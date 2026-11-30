@@ -8,6 +8,7 @@ Separates listing state transitions from prompt assembly:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -301,5 +302,7 @@ class ProgressiveListingMiddleware(AgentMiddleware):
         request: ModelRequest[ContextT],
         handler: Any,
     ) -> ModelResponse[Any]:
-        self._prepare_listings(request)
+        # Listing preparation does synchronous filesystem work (skill index
+        # scans, MCP registry probes); keep it off the event loop.
+        await asyncio.to_thread(self._prepare_listings, request)
         return await handler(request)

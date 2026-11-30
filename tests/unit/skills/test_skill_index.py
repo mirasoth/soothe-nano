@@ -40,7 +40,7 @@ def test_rebuild_only_reparses_changed(tmp_path: Path) -> None:
     _make_skill(root, "stable")
     _make_skill(root, "changing")
 
-    index = SkillIndex()
+    index = SkillIndex(scan_interval_seconds=0.0)
     with patch("soothe_nano.skills.index.SkillRoots.roots", return_value=((root, "user"),)):
         index.rebuild_if_stale()
 
@@ -63,7 +63,7 @@ def test_rebuild_removes_deleted_skills(tmp_path: Path) -> None:
     _make_skill(root, "keep")
     removable = _make_skill(root, "remove")
 
-    index = SkillIndex()
+    index = SkillIndex(scan_interval_seconds=0.0)
     with patch("soothe_nano.skills.index.SkillRoots.roots", return_value=((root, "user"),)):
         entries = index.rebuild_if_stale()
         assert len(entries) == 2
@@ -75,6 +75,53 @@ def test_rebuild_removes_deleted_skills(tmp_path: Path) -> None:
 
     assert len(entries) == 1
     assert entries[0].name == "keep"
+
+
+def test_staleness_window_returns_cached_within_interval(tmp_path: Path) -> None:
+    """Calls within the scan window skip the filesystem entirely."""
+    root = tmp_path / "skills"
+    root.mkdir()
+    _make_skill(root, "volatile", description="before")
+
+    index = SkillIndex(scan_interval_seconds=3600.0)
+    with patch("soothe_nano.skills.index.SkillRoots.roots", return_value=((root, "user"),)):
+        entries = index.rebuild_if_stale()
+        assert entries[0].description == "before"
+
+        _make_skill(root, "volatile", description="after")
+        cached = index.rebuild_if_stale()
+        assert cached[0].description == "before"
+
+        index.scan_interval_seconds = 0.0
+        refreshed = index.rebuild_if_stale()
+
+    assert refreshed[0].description == "after"
+
+
+def test_name_key_cache_skips_reread_on_forced_rescan(tmp_path: Path) -> None:
+    """Unchanged SKILL.md files are not re-read even when the window is off."""
+    root = tmp_path / "skills"
+    root.mkdir()
+    _make_skill(root, "alpha")
+
+    index = SkillIndex(scan_interval_seconds=0.0)
+
+    import soothe_deepagents.middleware.skills as sdm
+
+    real_parse = sdm.parse_skill_metadata
+    with (
+        patch("soothe_nano.skills.index.SkillRoots.roots", return_value=((root, "user"),)),
+        patch.object(sdm, "parse_skill_metadata", side_effect=real_parse) as mock_parse,
+    ):
+        index.rebuild_if_stale()
+        calls_after_first = mock_parse.call_count
+        assert calls_after_first > 0
+
+        index.rebuild_if_stale()
+
+    # Second scan reuses both the mtime-matched entries and the
+    # (path, mtime) name-key memo: zero parse calls.
+    assert mock_parse.call_count == calls_after_first
 
 
 def test_resolve_case_insensitive(tmp_path: Path) -> None:

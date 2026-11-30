@@ -188,7 +188,10 @@ class SkillActivationMiddleware(AgentMiddleware):
                 try:
                     from soothe_nano.skills.workspace_sync import WorkspaceSkillMirror
 
-                    WorkspaceSkillMirror(self._config, workspace).sync_specific(skill_name)
+                    mirror = WorkspaceSkillMirror(self._config, workspace)
+                    # Mirroring walks source/destination trees synchronously;
+                    # keep it off the event loop.
+                    await asyncio.to_thread(mirror.sync_specific, skill_name)
                 except Exception:  # noqa: BLE001
                     logger.exception("[Skill] sync failed for %s", skill_name)
 

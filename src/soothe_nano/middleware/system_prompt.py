@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextvars import Token
 from pathlib import Path
@@ -715,7 +716,9 @@ class SystemPromptMiddleware(AgentMiddleware):
             clear_langfuse_system_prompt_hint,
         )
 
-        modified_request = self.modify_request(request)
+        # Prompt assembly probes the filesystem synchronously (workspace
+        # resolution, instruction stats); keep it off the event loop.
+        modified_request = await asyncio.to_thread(self.modify_request, request)
         tok = self._langfuse_system_hint_push(modified_request)
         runnable_config = self._langfuse_runnable_config()
         try:

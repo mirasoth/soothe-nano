@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,12 @@ _CACHE_FILE = Path.home() / ".soothe" / "cache" / "skill_index.json"
 
 # Package-bundled built-in skills directory (kept for tests / introspection)
 _BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "builtin"
+
+# Default seconds between full directory rescans in rebuild_if_stale().
+_DEFAULT_SCAN_INTERVAL_SECONDS = 5.0
+
+# Upper bound for the (path, mtime) → name-key memo; cleared when exceeded.
+_NAME_KEY_CACHE_MAX = 8192
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,15 +55,29 @@ class SkillIndex:
     On name clashes across roots, the later root wins
     (``~/.soothe/skills`` > host builtins > nano builtins > ``~/.agents/skills``).
     Workspace/project skills are resolved by the loop at runtime, not here.
+
+    Args:
+        scan_interval_seconds: Minimum seconds between full directory rescans
+            in ``rebuild_if_stale``. Calls inside the window return cached
+            entries without any filesystem access. ``0`` disables the window
+            (rescan every call).
     """
 
-    _entries: dict[str, SkillIndexEntry] = field(default_factory=dict)
-    _loaded: bool = field(default=False)
+    scan_interval_seconds: float = _DEFAULT_SCAN_INTERVAL_SECONDS
+    _entries: dict[str, SkillIndexEntry] = field(default_factory=dict, init=False, repr=False)
+    _loaded: bool = field(default=False, init=False, repr=False)
+    _last_scan: float = field(default=0.0, init=False, repr=False)
+    _name_key_cache: dict[tuple[str, float], str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _sorted_entries: list[SkillIndexEntry] | None = field(default=None, init=False, repr=False)
 
     def entries(self) -> list[SkillIndexEntry]:
-        """Return all indexed entries sorted by name."""
+        """Return all indexed entries sorted by name (cached between rebuilds)."""
         self._ensure_loaded()
-        return sorted(self._entries.values(), key=lambda e: e.name.lower())
+        if self._sorted_entries is None:
+            self._sorted_entries = sorted(self._entries.values(), key=lambda e: e.name.lower())
+        return list(self._sorted_entries)
 
     def resolve(self, name: str) -> SkillIndexEntry | None:
         """Resolve a skill by name (case-insensitive)."""
@@ -66,8 +87,17 @@ class SkillIndex:
     def rebuild_if_stale(self) -> list[SkillIndexEntry]:
         """Stat all skill directories; re-parse only changed entries.
 
+        Scans are suppressed within ``scan_interval_seconds`` of the previous
+        scan so per-hop and per-tool-call invocations skip the filesystem.
+
         Returns the full list of current entries after refresh.
         """
+        now = time.monotonic()
+        if self._loaded and (now - self._last_scan) < self.scan_interval_seconds:
+            return self.entries()
+
+        self._last_scan = now
+        self._sorted_entries = None
         current_skills = self._discover_skill_dirs()
         changed = False
 
@@ -144,7 +174,9 @@ class SkillIndex:
                         st = skill_md.stat()
                     except OSError:
                         continue
-                    skill_name_key = self._discover_skill_name_key(skill_md, dir_entry.name)
+                    skill_name_key = self._discover_skill_name_key(
+                        skill_md, dir_entry.name, st.st_mtime
+                    )
                     by_name[skill_name_key] = (
                         Path(dir_entry.path).resolve(),
                         st.st_mtime,
@@ -152,8 +184,16 @@ class SkillIndex:
                     )
         return by_name
 
-    def _discover_skill_name_key(self, skill_md: Path, fallback_dir_name: str) -> str:
-        """Return lowercase dedupe key from frontmatter ``name`` when available."""
+    def _discover_skill_name_key(self, skill_md: Path, fallback_dir_name: str, mtime: float) -> str:
+        """Return lowercase dedupe key from frontmatter ``name`` when available.
+
+        Memoized by ``(path, mtime)`` so unchanged SKILL.md files are not
+        re-read on every scan.
+        """
+        cache_key = (str(skill_md), mtime)
+        cached = self._name_key_cache.get(cache_key)
+        if cached is not None:
+            return cached
         fallback = str(fallback_dir_name).strip().lower()
         try:
             text = skill_md.read_text(encoding="utf-8")
@@ -166,8 +206,13 @@ class SkillIndex:
         except Exception:  # noqa: BLE001
             return fallback
         if meta and meta.get("name"):
-            return str(meta["name"]).strip().lower()
-        return fallback
+            name_key = str(meta["name"]).strip().lower()
+        else:
+            name_key = fallback
+        if len(self._name_key_cache) >= _NAME_KEY_CACHE_MAX:
+            self._name_key_cache.clear()
+        self._name_key_cache[cache_key] = name_key
+        return name_key
 
     def _parse_skill_dir(
         self, skill_dir: Path, mtime: float, *, source: str = "user"
