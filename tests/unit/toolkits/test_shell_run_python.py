@@ -63,3 +63,55 @@ def test_run_python_restores_stderr_on_exception() -> None:
     original_stderr = sys.stderr
     tool._run(code="import sys, io; sys.stderr = io.StringIO(); raise ValueError('boom')")
     assert sys.stderr is original_stderr
+
+
+def test_run_python_reverts_overwritten_sys_modules_entry() -> None:
+    """A snippet stubbing an already-imported module must not poison the host."""
+    import json as real_json
+
+    tool = RunPythonREPLTool()
+    tool._run(code="import sys, types; sys.modules['json'] = types.ModuleType('json')")
+    assert sys.modules["json"] is real_json
+
+
+def test_run_python_removes_specless_stub_added_by_snippet() -> None:
+    """A snippet registering a fake ``ModuleType`` stub must not outlive the call."""
+    tool = RunPythonREPLTool()
+    tool._run(
+        code="import sys, types; sys.modules['_repl_added_stub'] = types.ModuleType('_repl_added_stub')"
+    )
+    assert "_repl_added_stub" not in sys.modules
+
+
+def test_run_python_keeps_genuine_import_added_by_snippet(tmp_path) -> None:
+    """A real (spec-backed) import made by the snippet persists across calls."""
+    mod_dir = tmp_path / "repl_import_probe"
+    mod_dir.mkdir()
+    (mod_dir / "_repl_import_probe_mod.py").write_text("VALUE = 41\n", encoding="utf-8")
+    tool = RunPythonREPLTool()
+    tool._run(
+        code=(f"import sys; sys.path.insert(0, {str(mod_dir)!r}); import _repl_import_probe_mod")
+    )
+    try:
+        assert "_repl_import_probe_mod" in sys.modules
+        assert sys.modules["_repl_import_probe_mod"].VALUE == 41
+    finally:
+        sys.modules.pop("_repl_import_probe_mod", None)
+
+
+def test_run_python_restores_deleted_sys_modules_entry() -> None:
+    """A snippet deleting an already-imported module must not break host imports."""
+    import json as real_json
+
+    tool = RunPythonREPLTool()
+    tool._run(code="import sys; del sys.modules['json']")
+    assert sys.modules["json"] is real_json
+
+
+def test_run_python_reverts_module_reloaded_by_snippet() -> None:
+    """``importlib.reload`` replaces the sys.modules entry; the host keeps the original."""
+    import json as real_json
+
+    tool = RunPythonREPLTool()
+    tool._run(code="import importlib, json; importlib.reload(json)")
+    assert sys.modules["json"] is real_json

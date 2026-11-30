@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Annotated, Any, Protocol
 
 from langchain_core.callbacks.manager import (
@@ -940,6 +941,46 @@ def _sanitize_python_repl_input(query: str) -> str:
     return query
 
 
+def _restore_host_modules(snapshot: Mapping[str, ModuleType]) -> None:
+    """Revert ``sys.modules`` damage done by a REPL snippet.
+
+    The REPL shares the host interpreter, so a snippet doing
+    ``sys.modules[name] = stub`` (or ``del sys.modules[name]``) for an
+    already-imported module would otherwise poison every later import in the
+    worker process for its remaining lifetime (e.g. stubbing ``httpx`` breaks
+    litellm/openai client construction). Genuine imports made by the snippet
+    (modules backed by an import spec) are kept: REPL imports persist across
+    calls by design. Spec-less ``ModuleType`` stubs added by the snippet are
+    removed so fake modules never outlive the call that created them.
+    """
+    replaced = [
+        name
+        for name, module in sys.modules.items()
+        if name in snapshot and module is not snapshot[name]
+    ]
+    deleted = [name for name in snapshot if name not in sys.modules]
+    added_stubs = [
+        name
+        for name, module in sys.modules.items()
+        if name not in snapshot and module.__spec__ is None and type(module) is ModuleType
+    ]
+    if not replaced and not deleted and not added_stubs:
+        return
+    logger.warning(
+        "run_python snippet mutated sys.modules; restoring host state "
+        "(replaced=%s deleted=%s stubs_removed=%s)",
+        replaced,
+        deleted,
+        added_stubs,
+    )
+    for name in replaced:
+        sys.modules[name] = snapshot[name]
+    for name in deleted:
+        sys.modules[name] = snapshot[name]
+    for name in added_stubs:
+        sys.modules.pop(name, None)
+
+
 class _SoothePythonREPL:
     """In-process Python REPL with an isolated globals namespace."""
 
@@ -951,6 +992,7 @@ class _SoothePythonREPL:
         """Execute ``command`` and return captured stdout/stderr (or ``repr(exc)``)."""
         from io import StringIO
 
+        modules_snapshot = dict(sys.modules)
         old_stdout = sys.stdout
         old_stderr = sys.stderr
         sys.stdout = out_buf = StringIO()
@@ -967,6 +1009,7 @@ class _SoothePythonREPL:
         finally:
             sys.stdout = old_stdout
             sys.stderr = old_stderr
+            _restore_host_modules(modules_snapshot)
 
 
 def _soothe_python_repl() -> _SoothePythonREPL:
