@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Skill index scans leave the hot path: `SkillIndex.rebuild_if_stale()` now suppresses rescans inside a 5-second staleness window (per model hop / per file-op tool call returns cached entries with zero filesystem access), memoizes the frontmatter name-key by `(path, mtime)` so unchanged `SKILL.md` files are never re-read even on forced rescans, and caches the sorted entry list between rebuilds. Listing preparation, system-prompt assembly, and workspace skill mirroring — all synchronous filesystem work that previously ran on the event loop — are offloaded via `asyncio.to_thread`.
+- Persisted tool results land in per-session subdirectories: `ToolResultStorageMiddleware` resolves the live `thread_id`/`loop_id` from request state instead of a static constructor value, so each session's files stay isolated under `{workspace}/.soothe/tool-results/{session_id}/`, and a new `retention_days` setting (default 7, 0 disables) sweeps stale files once per middleware instance off the event loop.
+- MemU memory store keeps the mappings file in an in-memory cache with write-through semantics: reads no longer re-parse the JSON per operation, and `add_many` coalesces to a single file write for the whole batch instead of one full rewrite per item.
+- Long-lived daemons no longer grow two unbounded bookkeeping structures: the per-(thread, skill) activation lock table prunes idle locks past 256 entries, and the tool-result eviction id set clears past 8192 entries.
+
 ## [2.1.3] - 2026-11-30
 
 ### Fixed

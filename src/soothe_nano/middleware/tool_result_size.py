@@ -40,6 +40,9 @@ DEFAULT_PER_MESSAGE_BUDGET_CHARS = 200_000
 
 _CHARS_PER_TOKEN = 4
 
+# Upper bound for the evicted-id guard set (cleared when exceeded).
+_EVICTED_IDS_MAX = 8192
+
 EVICTABLE_TOOLS = frozenset(
     {
         "read_file",
@@ -113,6 +116,37 @@ def _format_file_size(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.1f}KB"
     return f"{size / (1024 * 1024):.1f}MB"
+
+
+def cleanup_stale_tool_results(
+    workspace_root: Path,
+    retention_days: int,
+    *,
+    now: float | None = None,
+) -> int:
+    """Remove ``.soothe/tool-results/`` files older than ``retention_days``.
+
+    No-op when ``retention_days <= 0``. Returns the number of removed files.
+    """
+    if retention_days <= 0:
+        return 0
+    import time as _time
+
+    cutoff = (now if now is not None else _time.time()) - retention_days * 86400
+    root = workspace_root / ".soothe" / "tool-results"
+    removed = 0
+    if not root.is_dir():
+        return 0
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def persist_tool_result(
@@ -288,6 +322,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
         persist_threshold: int = DEFAULT_PERSIST_THRESHOLD_CHARS,
         per_message_budget: int = DEFAULT_PER_MESSAGE_BUDGET_CHARS,
         preview_chars: int = DEFAULT_PREVIEW_CHARS,
+        retention_days: int = 0,
     ) -> None:
         super().__init__()
         self._workspace_root = workspace_root
@@ -295,6 +330,38 @@ class ToolResultStorageMiddleware(AgentMiddleware):
         self._persist_threshold = persist_threshold
         self._per_message_budget = per_message_budget
         self._preview_chars = preview_chars
+        self._retention_days = max(0, int(retention_days))
+        self._retention_swept = False
+
+    def _resolve_session_id(self, request: Any) -> str:
+        """Prefer the live thread/loop id from request state over the static one.
+
+        This keeps each session's persisted results in its own subdirectory
+        instead of a shared bucket when the stack builder could not know the
+        session id at construction time.
+        """
+        state = getattr(request, "state", None)
+        if isinstance(state, dict):
+            sid = str(state.get("thread_id") or state.get("loop_id") or "")
+            if sid:
+                return sid
+        return self._session_id
+
+    async def _maybe_sweep_retention_once(self) -> None:
+        """Run the stale-file sweep once per middleware instance (off-loop)."""
+        if self._retention_swept or self._retention_days <= 0:
+            return
+        self._retention_swept = True
+        try:
+            removed = await asyncio.to_thread(
+                cleanup_stale_tool_results,
+                Path(self._workspace_root),
+                self._retention_days,
+            )
+            if removed:
+                logger.debug("[ToolResultStorage] Retention sweep removed %d stale files", removed)
+        except Exception:  # noqa: BLE001
+            logger.debug("[ToolResultStorage] Retention sweep failed", exc_info=True)
 
     async def awrap_tool_call(
         self,
@@ -310,9 +377,10 @@ class ToolResultStorageMiddleware(AgentMiddleware):
                 return result
             if len(content) <= self._persist_threshold:
                 return result
+            await self._maybe_sweep_retention_once()
             return await amaybe_persist_tool_result(
                 result,
-                self._session_id,
+                self._resolve_session_id(request),
                 Path(self._workspace_root),
                 self._persist_threshold,
                 self._preview_chars,
@@ -323,6 +391,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
             if isinstance(update, dict):
                 messages = update.get("messages")
                 if isinstance(messages, list):
+                    session_id = self._resolve_session_id(request)
                     patched: list[Any] = []
                     changed = False
                     for msg in messages:
@@ -334,7 +403,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
                             ):
                                 msg = await amaybe_persist_tool_result(
                                     msg,
-                                    self._session_id,
+                                    session_id,
                                     Path(self._workspace_root),
                                     self._persist_threshold,
                                     self._preview_chars,
@@ -374,6 +443,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
 
         candidates.sort(key=lambda x: x[2], reverse=True)
 
+        session_id = self._resolve_session_id(request)
         patched = list(messages)
         changed = False
         for idx, msg, size in candidates:
@@ -381,7 +451,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
                 break
             persisted = await amaybe_persist_tool_result(
                 msg,
-                self._session_id,
+                session_id,
                 Path(self._workspace_root),
                 self._persist_threshold,
                 self._preview_chars,
@@ -459,6 +529,10 @@ class ToolResultEvictionMiddleware(AgentMiddleware):
 
     def _build_stub(self, msg: ToolMessage) -> str:
         """Build a compact stub replacing evicted content."""
+        if len(self._evicted_ids) >= _EVICTED_IDS_MAX:
+            # Bound long-lived daemons: the set only guards against re-evicting
+            # an already-stubbed message, so a reset is behaviorally harmless.
+            self._evicted_ids.clear()
         self._evicted_ids.add(msg.tool_call_id)
         return f"[Evicted: {msg.name}(tool_call_id={msg.tool_call_id}) — re-invoke if needed]"
 

@@ -197,6 +197,7 @@ def build_soothe_middleware_stack(
                 ),
                 persist_threshold=storage_config.persist_threshold_chars,
                 per_message_budget=storage_config.per_message_budget_chars,
+                retention_days=storage_config.retention_days,
             )
         )
         logger.info("[Middleware] Tool result disk storage enabled")

@@ -1358,6 +1358,8 @@ class ToolResultStorageConfig(BaseModel):
         persist_threshold_chars: Character threshold above which to persist.
         per_message_budget_chars: Aggregate per-turn budget for tool results.
         preview_chars: Preview size shown in the compact reference.
+        retention_days: Days to keep persisted tool-result files under
+            ``{workspace}/.soothe/tool-results/``; 0 disables cleanup.
     """
 
     enabled: bool = Field(
@@ -1381,6 +1383,12 @@ class ToolResultStorageConfig(BaseModel):
         ge=500,
         le=10_000,
         description="Preview size shown in the compact reference (chars)",
+    )
+    retention_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        description="Days to keep persisted tool-result files (0 disables cleanup)",
     )
 
 

@@ -49,6 +49,10 @@ class MemuMemoryStore:
         self.agent_id = agent_id
         self.user_id = user_id
         self.enable_embeddings = enable_embeddings
+        # Mappings cache: loaded lazily, kept in sync on every mutation so
+        # reads never re-parse the mappings file and batch writes coalesce.
+        self._mappings_cache: dict[str, dict[str, Any]] | None = None
+        self._batch_depth = 0
 
         # Initialize LLM client if not provided
         if llm_client is None:
@@ -188,16 +192,25 @@ class MemuMemoryStore:
     # ==========================================
 
     async def add_many(self, memory_items: list[MemoryItem]) -> list[str]:
-        """Add multiple memory items in a batch operation."""
+        """Add multiple memory items in a batch operation.
+
+        Mapping writes coalesce: the mappings file is written once after the
+        batch instead of once per item.
+        """
         results = []
-        for item in memory_items:
-            try:
-                memory_id = await self.add(item)
-                results.append(memory_id)
-            except Exception:
-                logger.exception("Error adding memory item in batch")
-                # Continue with other items
-                results.append(str(uuid.uuid4()))  # Generate placeholder ID
+        self._batch_depth += 1
+        try:
+            for item in memory_items:
+                try:
+                    memory_id = await self.add(item)
+                    results.append(memory_id)
+                except Exception:
+                    logger.exception("Error adding memory item in batch")
+                    # Continue with other items
+                    results.append(str(uuid.uuid4()))  # Generate placeholder ID
+        finally:
+            self._batch_depth -= 1
+            self._flush_mappings()
         return results
 
     async def delete_many(self, memory_ids: list[str]) -> int:
@@ -476,16 +489,7 @@ class MemuMemoryStore:
         self, memory_id: str, memory_item: MemoryItem, memory_items: list[Any]
     ) -> None:
         """Store mapping between memory ID and MemU storage."""
-        mappings_file = self.memory_dir / f"{self.agent_id}_{self.user_id}_mappings.json"
-
-        # Load existing mappings
-        mappings = {}
-        if mappings_file.exists():
-            try:
-                with mappings_file.open() as f:
-                    mappings = json.load(f)
-            except Exception:
-                logger.warning("Error loading mappings", exc_info=True)
+        mappings = self._load_mappings()
 
         # Store new mapping
         mappings[memory_id] = {
@@ -504,65 +508,67 @@ class MemuMemoryStore:
             "memory_items": memory_items,  # MemU-specific data
         }
 
-        # Save mappings
+        self._write_mappings()
+
+    @property
+    def _mappings_file(self) -> Path:
+        """Mappings file path for this (agent, user) pair."""
+        return self.memory_dir / f"{self.agent_id}_{self.user_id}_mappings.json"
+
+    def _load_mappings(self) -> dict[str, dict[str, Any]]:
+        """Return the mappings table, cached in memory after first load."""
+        if self._mappings_cache is not None:
+            return self._mappings_cache
+        mappings: dict[str, dict[str, Any]] = {}
         try:
-            mappings_file.parent.mkdir(parents=True, exist_ok=True)
-            with mappings_file.open("w") as f:
-                json.dump(mappings, f, indent=2)
+            if self._mappings_file.exists():
+                with self._mappings_file.open() as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    mappings = loaded
+        except Exception:
+            logger.warning("Error loading mappings", exc_info=True)
+        self._mappings_cache = mappings
+        return mappings
+
+    def _write_mappings(self) -> None:
+        """Persist the mappings cache; no-op inside a batch (single flush at end)."""
+        if self._mappings_cache is None or self._batch_depth > 0:
+            return
+        try:
+            self._mappings_file.parent.mkdir(parents=True, exist_ok=True)
+            with self._mappings_file.open("w") as f:
+                json.dump(self._mappings_cache, f, indent=2)
+        except Exception:
+            logger.exception("Error saving mappings")
+
+    def _flush_mappings(self) -> None:
+        """Force-write the mappings cache even inside a batch (batch teardown)."""
+        if self._mappings_cache is None:
+            return
+        try:
+            self._mappings_file.parent.mkdir(parents=True, exist_ok=True)
+            with self._mappings_file.open("w") as f:
+                json.dump(self._mappings_cache, f, indent=2)
         except Exception:
             logger.exception("Error saving mappings")
 
     def _get_memory_mapping(self, memory_id: str) -> dict[str, Any] | None:
         """Get mapping data for a memory ID."""
-        mappings_file = self.memory_dir / f"{self.agent_id}_{self.user_id}_mappings.json"
-
-        if not mappings_file.exists():
-            return None
-
-        try:
-            with mappings_file.open() as f:
-                mappings = json.load(f)
-            return mappings.get(memory_id)
-        except Exception:
-            logger.exception("Error loading mapping for %s", memory_id)
-            return None
+        return self._load_mappings().get(memory_id)
 
     def _get_all_memory_mappings(self) -> dict[str, dict[str, Any]]:
         """Get all memory mappings."""
-        mappings_file = self.memory_dir / f"{self.agent_id}_{self.user_id}_mappings.json"
-
-        if not mappings_file.exists():
-            return {}
-
-        try:
-            with mappings_file.open() as f:
-                return json.load(f)
-        except Exception:
-            logger.exception("Error loading all mappings")
-            return {}
+        return dict(self._load_mappings())
 
     def _remove_memory_mapping(self, memory_id: str) -> bool:
         """Remove a memory mapping."""
-        mappings_file = self.memory_dir / f"{self.agent_id}_{self.user_id}_mappings.json"
-
-        if not mappings_file.exists():
-            return False
-
-        try:
-            with mappings_file.open() as f:
-                mappings = json.load(f)
-
-            if memory_id in mappings:
-                del mappings[memory_id]
-
-                with mappings_file.open("w") as f:
-                    json.dump(mappings, f, indent=2)
-                return True
-        except Exception:
-            logger.exception("Error removing mapping for %s", memory_id)
-            return False
-        else:
-            return False
+        mappings = self._load_mappings()
+        if memory_id in mappings:
+            del mappings[memory_id]
+            self._write_mappings()
+            return True
+        return False
 
     def _reconstruct_memory_item(
         self, memory_id: str, mapping: dict[str, Any]

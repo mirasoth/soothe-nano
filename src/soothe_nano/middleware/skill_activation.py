@@ -41,6 +41,9 @@ FILE_OP_TOOLS: frozenset[str] = frozenset(
 )
 _PATH_KEYS: tuple[str, ...] = ("file_path", "path", "filepath", "file")
 
+# Upper bound for the per-(thread, skill) lock table before idle prune.
+_LOCKS_MAX = 256
+
 
 class SkillActivationState(AgentState[Any]):
     """Graph state channel carrying progressive skill activation state."""
@@ -466,6 +469,9 @@ class SkillActivationMiddleware(AgentMiddleware):
 
     async def _lock_for(self, key: tuple[str, str]) -> asyncio.Lock:
         async with self._locks_guard:
+            if len(self._locks) >= _LOCKS_MAX:
+                # Bound long-lived daemons: drop idle locks, keep held ones.
+                self._locks = {k: lock for k, lock in self._locks.items() if lock.locked()}
             lock = self._locks.get(key)
             if lock is None:
                 lock = asyncio.Lock()
