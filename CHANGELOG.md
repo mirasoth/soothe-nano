@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-11-30
+
+### Fixed
+- `run_python` (in-process REPL) no longer lets a snippet corrupt the host interpreter's module state. A snippet doing `sys.modules[name] = stub` for an already-imported module (observed in the wild: stubbing `httpx` while testing code whose native deps aren't installed) poisoned the worker process for its remaining lifetime — every later litellm/openai call failed with `Invalid 'http_client' argument; Expected an instance of 'httpx.AsyncClient' or 'httpx2.AsyncClient'`. The REPL now snapshots `sys.modules` per call and restores overwrites/deletions of pre-existing entries, and removes spec-less `ModuleType` stubs the snippet added. Genuine spec-backed imports made by the snippet persist across calls (documented REPL semantics unchanged), and stubs remain usable within the call that created them.
+
 ## [2.1.2] - 2026-11-27
 
 ### Fixed
