@@ -42,6 +42,21 @@ class TestResolvePlacement:
         assert resolve_placement("current_datetime") == PLACEMENT_HOST
         assert resolve_placement("no_such_tool_xyz") == PLACEMENT_DENY
 
+    def test_soothe_host_injected_tools_are_registered(self) -> None:
+        """Host-injected HITL affordances must resolve, never fail-closed deny.
+
+        Regression: ``request_plan_mode`` (built by the soothe host in
+        packages/soothe) had no registry entry, so every sandbox-mode agent
+        build raised ValueError at the placement gate.
+        """
+        for name in ("ask_user", "request_plan_mode"):
+            assert resolve_placement(name) == PLACEMENT_HOST, name
+
+    def test_mcp_resource_tools_are_host_infra(self) -> None:
+        """Both resource tools are pure registry reads over MCP servers."""
+        for name in ("mcp_resources_list", "mcp_resources_read"):
+            assert resolve_placement(name) == PLACEMENT_HOST, name
+
     def test_config_override_wins(self) -> None:
         class Cfg:
             class sandbox:  # noqa: N801 - simple namespace stand-in

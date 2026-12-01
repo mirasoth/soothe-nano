@@ -69,6 +69,7 @@ HOST_INFRA_TOOL_NAMES = frozenset(
         "invoke_skill",
         "search_mcp_tools",
         "mcp_resources_list",
+        "mcp_resources_read",
     }
 )
 

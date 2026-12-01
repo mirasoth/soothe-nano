@@ -539,6 +539,21 @@ _register(
     )
 )
 
+# Agent-mode affordance injected by the soothe host (packages/soothe): the
+# model asks the operator to switch the next goal to plan mode. Pure HITL
+# coordination — no filesystem or execution reach, so it must stay host-side
+# under a sandbox backend (generic outcome derives ``host`` placement).
+_register(
+    ToolMeta(
+        name="request_plan_mode",
+        display_name="RequestPlanMode",
+        arg_keys=("reason",),
+        category="generic",
+        outcome_type="generic",
+        source="soothe",
+    )
+)
+
 _register(
     ToolMeta(
         name="compact_conversation",
