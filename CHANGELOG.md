@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.6] - 2026-12-01
+
 ### Changed
 
 - `os_sandbox` network egress is now a tiered policy surface (RFC-CORE-012): `sandbox.backend.os_sandbox.network` accepts three orthogonal boolean switches (`loopback` / `local_network` / `public`), per-port loopback narrowing (`loopback_ports`), a Unix-socket path allowlist (`unix_sockets`), and one-line boolean shortcuts (`network: false` = offline, `network: true` = public-only) that unfold to the explicit fields at load. The default (key omitted) is **public-only** — on the Seatbelt tier the sandboxed shell plane gains outbound internet access where it previously had none (declared change: the network surface never shipped — the RFC-CORE-011 `egress` placeholder key permanently errored and is now deleted, failing validation with a migration message pointing at `network`). Enforcement is bounded by the platform, probed against sandbox-exec on macOS 26: `(remote …)` filters are host-granular (host part only `*` or `localhost`, port mandatory), so the loopback and public tiers are enforced exactly (loopback denied by default via the `localhost:*` deny under the broad allow; `loopback_ports` uses the most-specific-wins deny/re-allow pair), while `local_network` is **inexpressible** — any written switch is a loud config error naming the constraint — and with `public` enabled the private ranges and cloud metadata endpoints remain reachable, reported honestly in the new `network_posture` ledger (`enforced_by`, `dns`, `loopback_ports`, `limitations`). The bwrap tier stays structurally loopback-only (explicitly-written network configs error loudly; the omitted key is the structural default); Landlock keeps no boundary (explicit configs error; posture reports `enforced_by: uncontrolled`). `domains` is reserved for the follow-up egress relay RFC — a non-null value is a loud error. Network keys are dead and refused when `sandbox.enabled: false`; the agent builder logs the network posture alongside the sandbox posture.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.5...v2.1.6
 
 ## [2.1.5] - 2026-12-01
 
