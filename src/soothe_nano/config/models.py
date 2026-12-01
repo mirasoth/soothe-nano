@@ -882,19 +882,15 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_enabled_requires_backend(self) -> SandboxConfig:
-        """``enabled=true`` requires a ``backend`` config; network needs one."""
+        """``enabled=true`` requires a ``backend`` config.
+
+        When ``enabled`` is false, the ``backend`` (including any
+        ``os_sandbox.network`` block) is ignored — operators may keep a
+        fully-configured backend in place and toggle only ``enabled``.
+        """
         if self.enabled and self.backend is None:
             msg = "sandbox.enabled=true requires sandbox.backend config"
             raise ValueError(msg)
-        if not self.enabled:
-            os_cfg = self.backend.os_sandbox if self.backend is not None else None
-            if os_cfg is not None and os_cfg.network is not None:
-                msg = (
-                    "network policy requires an engaged sandbox backend — "
-                    "sandbox.enabled=false makes sandbox.backend.os_sandbox.network "
-                    "a dead key; enable the sandbox or drop the network block"
-                )
-                raise ValueError(msg)
         return self
 
 

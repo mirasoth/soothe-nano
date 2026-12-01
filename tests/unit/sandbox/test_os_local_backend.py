@@ -670,16 +670,18 @@ class TestNetworkConfigValidation:
         with pytest.raises(ValueError, match="replaced by the network"):
             OsLocalSandboxConfig.model_validate({"egress": {"enabled": False}})
 
-    def test_network_dead_key_when_sandbox_disabled(self) -> None:
+    def test_network_ignored_when_sandbox_disabled(self) -> None:
         from soothe_nano.config.models import SandboxBackendConfig, SandboxConfig
 
-        with pytest.raises(ValueError, match="engaged sandbox backend"):
-            SandboxConfig(
-                enabled=False,
-                backend=SandboxBackendConfig(
-                    type="os_sandbox", os_sandbox=OsLocalSandboxConfig(network=True)
-                ),
-            )
+        cfg = SandboxConfig(
+            enabled=False,
+            backend=SandboxBackendConfig(
+                type="os_sandbox", os_sandbox=OsLocalSandboxConfig(network=True)
+            ),
+        )
+        assert cfg.backend is not None
+        assert cfg.backend.os_sandbox is not None
+        assert cfg.backend.os_sandbox.network is not None
 
     def test_network_alive_key_when_sandbox_enabled(self) -> None:
         from soothe_nano.config.models import SandboxBackendConfig, SandboxConfig
