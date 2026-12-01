@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.8] - 2026-12-01
+
+### Fixed
+
+- `sandbox.backend.os_sandbox.network` no longer raises a dead-key error when `sandbox.enabled: false`. Operators can now keep a fully-configured backend (including the `network` block) in place and toggle only `enabled` — the backend is silently ignored when the sandbox is off. Previously the config loader refused a present `network` key under a disabled sandbox, forcing operators to strip the entire backend block just to turn the sandbox off.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.7...v2.1.8
+
+## [2.1.7] - 2026-12-01
+
+### Changed
+
+- Tool placement: registered `request_plan_mode` as a host-side generic tool (pure HITL coordination — no filesystem or execution reach). Optimized placement derivation.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.6...v2.1.7
+
 ## [2.1.6] - 2026-12-01
 
 ### Changed
