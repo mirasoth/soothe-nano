@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from soothe_nano.config.models import OsLocalSandboxConfig
+from soothe_nano.config.models import OsLocalSandboxConfig, OsNetworkConfig
 from soothe_nano.sandbox.os_local import (
     OsLocalSandbox,
     _probe_bwrap,
@@ -105,6 +105,68 @@ class TestSeatbeltIntegration:
             assert "BLOCKED" in response.output
         finally:
             listener.close()
+
+    @requires_seatbelt
+    def test_network_loopback_tier_allows_localhost(self, tmp_path: Path) -> None:
+        """RFC-CORE-012 loopback tier: ``localhost:*`` covers v4 and v6."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        try:
+            code = (
+                "import socket\n"
+                "try:\n"
+                f"    socket.create_connection(('127.0.0.1', {port}), timeout=2)\n"
+                "    print('CONNECTED')\n"
+                "except OSError as exc:\n"
+                "    print('BLOCKED', exc)\n"
+            )
+            sandbox = _sandbox(tmp_path, network=OsNetworkConfig(loopback=True, public=False))
+            response = sandbox.execute(
+                f"{shlex.quote(_in_sandbox_python())} -c {shlex.quote(code)}"
+            )
+            assert "CONNECTED" in response.output
+        finally:
+            listener.close()
+
+    @requires_seatbelt
+    def test_network_loopback_ports_narrow_and_reallow_with_public(self, tmp_path: Path) -> None:
+        """Port tier under ``public``: broad loopback deny + port re-allow.
+
+        Pins the most-specific-wins rule the clause generator relies on:
+        ``deny localhost:*`` + ``allow localhost:PORT`` must permit the
+        listed port while an unlisted one stays denied.
+        """
+        allowed = socket.socket()
+        allowed.bind(("127.0.0.1", 0))
+        allowed.listen(1)
+        port = allowed.getsockname()[1]
+        denied = socket.socket()
+        denied.bind(("127.0.0.1", 0))
+        denied.listen(1)
+        other_port = denied.getsockname()[1]
+        try:
+            code = (
+                "import socket\n"
+                f"for port in ({port}, {other_port}):\n"
+                "    try:\n"
+                "        socket.create_connection(('127.0.0.1', port), timeout=2)\n"
+                "        print('CONNECTED', port)\n"
+                "    except OSError as exc:\n"
+                "        print('BLOCKED', port)\n"
+            )
+            sandbox = _sandbox(
+                tmp_path, network=OsNetworkConfig(loopback=True, loopback_ports=[port])
+            )
+            response = sandbox.execute(
+                f"{shlex.quote(_in_sandbox_python())} -c {shlex.quote(code)}"
+            )
+            assert f"CONNECTED {port}" in response.output
+            assert f"BLOCKED {other_port}" in response.output
+        finally:
+            allowed.close()
+            denied.close()
 
     @requires_seatbelt
     def test_read_outside_allow_set_denied(self, tmp_path: Path) -> None:

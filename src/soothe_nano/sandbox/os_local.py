@@ -25,7 +25,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from soothe_deepagents.backends.protocol import (
     FILE_NOT_FOUND,
@@ -37,7 +37,7 @@ from soothe_deepagents.backends.protocol import (
 )
 from soothe_deepagents.backends.sandbox import BaseSandbox
 
-from soothe_nano.config.models import OsLocalSandboxConfig
+from soothe_nano.config.models import OsLocalSandboxConfig, OsNetworkConfig
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +172,128 @@ class OsSandboxCapabilityError(OsSandboxError):
 
 
 class OsSandboxConfigError(OsSandboxError):
-    """Invalid backend configuration (unbound workspace, egress surface)."""
+    """Invalid backend configuration (unbound workspace, network surface)."""
+
+
+# ---------------------------------------------------------------------------
+# Network access tiers (RFC-CORE-012)
+# ---------------------------------------------------------------------------
+
+# Seatbelt network filter facts, probed against sandbox-exec on macOS 26:
+# a ``(remote ...)`` address must be ``host:port`` (port mandatory, ``*``
+# allowed), and the host part accepts only ``*`` or ``localhost`` — CIDR
+# notation and address ranges are rejected at profile-compile time. The
+# literal ``localhost`` matches both IPv4 (127.0.0.1) and IPv6 (::1)
+# loopback. Rules resolve most-specific-wins (order-independent): a broad
+# allow plus a host-specific deny denies, and a port-specific allow beats a
+# broader deny. Consequences baked into the clause generator below:
+# * loopback is fully addressable (``localhost:*`` / ``localhost:PORT``);
+# * private/link-local ranges and per-IP cloud metadata endpoints cannot
+#   be selected at all — ``public`` leaves them reachable (reported as a
+#   limitation by ``network_posture``, RFC-CORE-012 §5.10).
+_MACOS_RESOLVER_UDS = "/var/run/mDNSResponder"
+
+
+class _NetworkPolicy(NamedTuple):
+    """Resolved network policy (RFC-CORE-012 §5.3 tier/form matrix)."""
+
+    loopback: bool
+    local_network: bool
+    public: bool
+    loopback_ports: tuple[int, ...] | None
+    unix_sockets: tuple[str, ...]
+    dns: str  # "none" | "resolver"
+    enforced_by: str  # "seatbelt" | "netns" | "uncontrolled"
+
+
+def _resolve_network_policy(tier: OsSandboxTier, network: OsNetworkConfig | None) -> _NetworkPolicy:
+    """Resolve the config form against the tier — enforce, or refuse loudly.
+
+    Omitted key (``None``) means the tier default, honestly reported:
+    Seatbelt applies the RFC defaults (public-only), bwrap keeps the
+    structural loopback-only netns, Landlock keeps no boundary. An
+    explicitly-written policy on bwrap/Landlock is a loud error — those
+    tiers cannot enforce it and pretending otherwise would be the silent
+    fallback RFC-CORE-011 §3.2 exists to prevent.
+    """
+    if network is None:
+        if tier == "seatbelt":
+            return _NetworkPolicy(
+                loopback=False,
+                local_network=False,
+                public=True,
+                loopback_ports=None,
+                unix_sockets=(),
+                dns="resolver",
+                enforced_by="seatbelt",
+            )
+        if tier == "bwrap":
+            return _NetworkPolicy(
+                loopback=True,
+                local_network=False,
+                public=False,
+                loopback_ports=None,
+                unix_sockets=(),
+                dns="none",
+                enforced_by="netns",
+            )
+        # Landlock: no network boundary — the process keeps the full host
+        # network, so the posture reports the *actual* state, not the intent.
+        return _NetworkPolicy(
+            loopback=True,
+            local_network=True,
+            public=True,
+            loopback_ports=None,
+            unix_sockets=(),
+            dns="resolver",
+            enforced_by="uncontrolled",
+        )
+    if tier == "bwrap":
+        msg = (
+            "os_sandbox bwrap tier cannot enforce an explicit network policy — the "
+            "unprivileged netns provides loopback only (no egress path without "
+            "CAP_NET_ADMIN; seccomp cannot filter connect targets). Omit "
+            "sandbox.backend.os_sandbox.network to accept the structural "
+            "loopback-only default, or use the Seatbelt tier (or the egress "
+            "relay follow-up RFC) for outbound tiers."
+        )
+        raise OsSandboxConfigError(msg)
+    if tier == "landlock":
+        msg = (
+            "os_sandbox landlock tier cannot enforce any network policy "
+            "(file-access denial only — the process keeps the full host network). "
+            "Omit sandbox.backend.os_sandbox.network, or use a full tier."
+        )
+        raise OsSandboxConfigError(msg)
+    if network.local_network:
+        # Seatbelt remote filters are host-granular: hosts are only `*` or
+        # `localhost`, so private/link-local ranges cannot be selected. A
+        # written local_network switch therefore either promises a tier the
+        # backend cannot deliver (public off) or restates what public already
+        # implies — refusing it loudly beats a silent no-op.
+        msg = (
+            "os_sandbox seatbelt tier cannot express the local_network switch: "
+            "Seatbelt (remote ...) network filters address hosts only as '*' or "
+            "'localhost' — private/link-local ranges and per-IP cloud metadata "
+            "endpoints cannot be selected. With 'public' enabled the local network "
+            "is reachable (documented limitation, reported by the network posture); "
+            "without it, nothing beyond loopback is. Leave local_network false (or "
+            "omit it), or wait for the egress relay follow-up for range-selective "
+            "tiers."
+        )
+        raise OsSandboxConfigError(msg)
+    dns = "resolver" if network.public else "none"
+    return _NetworkPolicy(
+        loopback=network.loopback,
+        local_network=network.local_network,
+        public=network.public,
+        loopback_ports=(
+            tuple(network.loopback_ports) if network.loopback_ports is not None else None
+        ),
+        unix_sockets=tuple(network.unix_sockets),
+        dns=dns,
+        enforced_by="seatbelt",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -486,12 +607,65 @@ class _SeatbeltSession:
     roots + workspace ancestors) is allowed because git and friends lstat
     the cwd chain; the root directory itself is listable (getcwd walks
     ``..``), exposing top-level names only.
+
+    Outbound network follows the resolved policy (RFC-CORE-012): ``network``
+    defaults to the public-only posture when not provided.
     """
 
-    def __init__(self, workspace: Path, scratch: Path) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        scratch: Path,
+        network: _NetworkPolicy | None = None,
+    ) -> None:
         self._workspace = workspace
         self._scratch = scratch
+        self._network = network or _resolve_network_policy("seatbelt", None)
         self._profile = self._build_profile()
+
+    def _network_clauses(self) -> list[str]:
+        """RFC-CORE-012 §5.5 clause set from the resolved policy.
+
+        Seatbelt network filters are host-granular (see the probe-facts
+        comment above the policy section): addresses are ``host:port`` with
+        host ``*`` or ``localhost``, and rules resolve most-specific-wins.
+        Offline → no IP clauses (the root deny carries the boundary; the
+        unix-socket allowlist still applies — it is tier-independent).
+        Loopback broad → one ``localhost:*`` allow; with ``loopback_ports``
+        the broad clause is replaced by per-port allows. ``public`` emits a
+        broad allow and, unless loopback is broadly enabled, a
+        ``localhost:*`` deny with the listed ports re-allowed below — the
+        deny/re-allow pair rides the most-specific-wins rule (pinned by
+        integration probes, independent of clause order). Private ranges
+        and metadata endpoints cannot be addressed, so ``public`` leaves
+        them reachable (documented limitation, honest
+        ``network_posture``).
+        """
+        p = self._network
+        lines: list[str] = []
+        loopback_broad = p.loopback and not p.loopback_ports
+        if p.public:
+            lines.append("(allow network-outbound)")
+            if not loopback_broad:
+                # Loopback stays denied (fully, or except the ports
+                # re-allowed below — most-specific-wins).
+                lines.append('(deny network-outbound (remote ip "localhost:*"))')
+        elif loopback_broad:
+            lines.append('(allow network-outbound (remote ip "localhost:*"))')
+        if p.loopback and p.loopback_ports:
+            for port in p.loopback_ports:
+                lines.append(f'(allow network-outbound (remote ip "localhost:{port}"))')
+        # UDS allowlist (default deny) + the auto resolver socket (DNS
+        # follows the tier: public gets resolver access; loopback-only
+        # stays IP-literal).
+        uds_paths = list(p.unix_sockets)
+        if p.public:
+            uds_paths.append(_MACOS_RESOLVER_UDS)
+        for path in uds_paths:
+            lines.append(
+                f'(allow network-outbound (remote unix-socket (literal "{_seatbelt_quote(path)}")))'
+            )
+        return lines
 
     def _build_profile(self) -> str:
         # Seatbelt matches firmlink-redirected paths (/var -> /private/var)
@@ -526,6 +700,7 @@ class _SeatbeltSession:
             f' (subpath "{_seatbelt_quote(scratch)}"))',
             '(allow file-write-data (literal "/dev/null"))',
         ]
+        lines.extend(self._network_clauses())
         return "\n".join(lines)
 
     def build_argv(self, command: str) -> list[str]:
@@ -756,10 +931,31 @@ class OsLocalSandbox(BaseSandbox):
         if config.workspace_root:
             self.bind_workspace(config.workspace_root)
         self._tier = self._select_tier(config)
+        # RFC-CORE-012: resolve the network policy against the tier —
+        # enforce or refuse loudly (bwrap/Landlock reject explicit configs).
+        network = config.network
+        if isinstance(network, bool):
+            # Programmatic construction bypasses model validation; unfold
+            # the shortcuts exactly like the config validator does.
+            network = (
+                OsNetworkConfig()
+                if network
+                else OsNetworkConfig(loopback=False, local_network=False, public=False)
+            )
+        self._network = _resolve_network_policy(self._tier, network)
         self._popen = popen or subprocess.Popen
         self._session: _SeatbeltSession | _BwrapSession | _LandlockSession | None = None
         self._pgids: set[int] = set()
-        logger.info("[Init] os_sandbox backend: id=%s tier=%s", self._id, self._tier)
+        logger.info(
+            "[Init] os_sandbox backend: id=%s tier=%s network.enforced_by=%s "
+            "network.public=%s network.loopback=%s network.local=%s",
+            self._id,
+            self._tier,
+            self._network.enforced_by,
+            self._network.public,
+            self._network.loopback,
+            self._network.local_network,
+        )
 
     # -- identity / introspection ------------------------------------------------
 
@@ -775,6 +971,44 @@ class OsLocalSandbox(BaseSandbox):
     def sandbox_posture(self) -> str:
         """Backend-level posture (the agent builder's value is authoritative)."""
         return _posture_for_tier(self._tier)
+
+    @property
+    def network_posture(self) -> dict[str, object]:
+        """Network enforcement state (RFC-CORE-012 §5.8) — the honest ledger.
+
+        ``enforced_by`` names the mechanism: ``"seatbelt"`` (profile
+        clauses), ``"netns"`` (bwrap structural loopback), or
+        ``"uncontrolled"`` (Landlock — the object then reports the *actual*
+        state, not the config: everything reachable). On Seatbelt the
+        reported switches are the *actual enforced* state, not the config
+        intent: host-granular filters cannot address private/link-local
+        ranges, so ``public`` leaves the local network (and cloud metadata
+        endpoints) reachable — surfaced in ``limitations`` rather than
+        silently assumed safe.
+        """
+        p = self._network
+        limitations: list[str] = []
+        local_network = p.local_network
+        if p.public and not p.local_network:
+            local_network = True
+            limitations.append(
+                "private ranges and metadata endpoints remain reachable "
+                "(seatbelt remote filters address hosts only as * or localhost)"
+            )
+        # Effective UDS allow set: operator paths + the auto-added resolver
+        # socket when DNS follows the tier (public on Seatbelt; the full
+        # host network on Landlock).
+        resolver_count = 1 if p.public else 0
+        return {
+            "loopback": p.loopback,
+            "local_network": local_network,
+            "public": p.public,
+            "loopback_ports": p.loopback_ports,
+            "unix_sockets": len(p.unix_sockets) + resolver_count,
+            "dns": p.dns,
+            "enforced_by": p.enforced_by,
+            "limitations": tuple(limitations),
+        }
 
     # -- workspace binding -------------------------------------------------------
 
@@ -858,7 +1092,7 @@ class OsLocalSandbox(BaseSandbox):
             ws = self._require_workspace()
             scratch = Path(self._scratch)
             if self._tier == "seatbelt":
-                self._session = _SeatbeltSession(ws, scratch)
+                self._session = _SeatbeltSession(ws, scratch, network=self._network)
             elif self._tier == "bwrap":
                 self._session = _BwrapSession(ws, scratch, spawn_prefix=_bwrap_spawn_prefix())
             else:

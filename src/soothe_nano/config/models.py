@@ -662,22 +662,48 @@ _OS_SANDBOX_DEFAULT_ENV_ALLOWLIST = (
 )
 
 
-class OsLocalEgressConfig(BaseModel):
-    """Egress policy surface for the os_sandbox backend (default deny).
+class OsNetworkConfig(BaseModel):
+    """Network-access policy for the os_sandbox backend (RFC-CORE-012).
+
+    Three orthogonal boolean switches plus refinement fields. The field
+    defaults are the RFC defaults (public-only): public egress on, loopback
+    and local network denied.
 
     Args:
-        enabled: Must stay ``False`` — the egress relay is a follow-up spec;
-            enabling it is a loud config-time failure, never a silent no-op.
+        loopback: Allow connections to the local machine (127/8, ::1).
+        loopback_ports: Optional port allowlist narrowing the loopback tier
+            (credential-bearing surface). ``None`` = all ports.
+        local_network: Allow private/link-local ranges (cloud metadata
+            endpoints are denied in every tier regardless).
+        public: Allow everything else (the public internet).
+        domains: Reserved for the egress relay RFC — a non-null value is a
+            loud config-time failure, never a silent no-op. The relay RFC
+            will define ``public: true, domains: [...]``.
+        unix_sockets: Explicit Unix-domain-socket path allowlist; default
+            deny. Only the Seatbelt tier supports it (bwrap /run is not
+            bound into the namespace).
     """
 
-    enabled: bool = Field(default=False)
+    loopback: bool = Field(default=False)
+    loopback_ports: list[int] | None = Field(default=None)
+    local_network: bool = Field(default=False)
+    public: bool = Field(default=True)
+    domains: list[str] | None = Field(default=None)
+    unix_sockets: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_not_yet_implemented(self) -> OsLocalEgressConfig:
-        if self.enabled:
+    def _validate_reserved_and_ports(self) -> OsNetworkConfig:
+        if self.domains is not None:
             msg = (
-                "sandbox.backend.os_sandbox.egress.enabled=true is not implemented yet — "
-                "the default-deny boundary stays closed until the egress relay lands"
+                "sandbox.backend.os_sandbox.network.domains is reserved for the egress "
+                "relay RFC (public: true, domains: [...]) — domain-level allowlisting "
+                "is not implemented yet"
+            )
+            raise ValueError(msg)
+        if self.loopback_ports is not None and not self.loopback:
+            msg = (
+                "sandbox.backend.os_sandbox.network.loopback_ports requires "
+                "network.loopback=true (contradiction otherwise)"
             )
             raise ValueError(msg)
         return self
@@ -702,7 +728,15 @@ class OsLocalSandboxConfig(BaseModel):
         default_timeout: Fallback ``execute`` timeout in seconds.
         env_allowlist: Exact environment keys the child may receive; secrets
             outside the allowlist never cross the sandbox boundary.
-        egress: Egress policy (default deny; see :class:`OsLocalEgressConfig`).
+        network: Outbound network policy (RFC-CORE-012). Three forms unfold
+            to the same field set: ``false`` → offline (every switch off),
+            ``true`` → the RFC defaults (public-only), an
+            :class:`OsNetworkConfig` object → explicit contract. Omitted
+            (``None``) → tier default: Seatbelt applies the RFC defaults
+            (public-only profile); bwrap keeps the structural loopback-only
+            netns; Landlock keeps no network boundary (uncontrolled).
+            Explicitly-written requests on bwrap/Landlock are loud
+            configuration errors — those tiers cannot enforce them.
     """
 
     type: Literal["os_sandbox"] = Field(default="os_sandbox")
@@ -713,7 +747,32 @@ class OsLocalSandboxConfig(BaseModel):
     env_allowlist: list[str] = Field(
         default_factory=lambda: list(_OS_SANDBOX_DEFAULT_ENV_ALLOWLIST)
     )
-    egress: OsLocalEgressConfig = Field(default_factory=OsLocalEgressConfig)
+    network: bool | OsNetworkConfig | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_egress_key(cls, data: Any) -> Any:
+        """The RFC-CORE-011 ``egress`` placeholder is replaced by ``network``."""
+        if isinstance(data, dict) and "egress" in data:
+            msg = (
+                "sandbox.backend.os_sandbox.egress was replaced by the network "
+                "policy key (RFC-CORE-012) — move the policy to "
+                "sandbox.backend.os_sandbox.network"
+            )
+            raise ValueError(msg)
+        return data
+
+    @field_validator("network", mode="after")
+    @classmethod
+    def _unfold_network_shortcut(
+        cls, value: bool | OsNetworkConfig | None
+    ) -> OsNetworkConfig | None:
+        """Boolean shortcuts unfold to the explicit object form at load."""
+        if value is True:
+            return OsNetworkConfig()
+        if value is False:
+            return OsNetworkConfig(loopback=False, local_network=False, public=False)
+        return value
 
 
 class SandboxBackendConfig(BaseModel):
@@ -823,10 +882,19 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_enabled_requires_backend(self) -> SandboxConfig:
-        """``enabled=true`` requires a ``backend`` config."""
+        """``enabled=true`` requires a ``backend`` config; network needs one."""
         if self.enabled and self.backend is None:
             msg = "sandbox.enabled=true requires sandbox.backend config"
             raise ValueError(msg)
+        if not self.enabled:
+            os_cfg = self.backend.os_sandbox if self.backend is not None else None
+            if os_cfg is not None and os_cfg.network is not None:
+                msg = (
+                    "network policy requires an engaged sandbox backend — "
+                    "sandbox.enabled=false makes sandbox.backend.os_sandbox.network "
+                    "a dead key; enable the sandbox or drop the network block"
+                )
+                raise ValueError(msg)
         return self
 
 

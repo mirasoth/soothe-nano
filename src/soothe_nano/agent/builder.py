@@ -727,6 +727,16 @@ class AgentBuilder:
         """
         return getattr(self, "_sandbox_posture", None)
 
+    @property
+    def sandbox_network(self) -> dict[str, object] | None:
+        """Network posture from the last sandbox-mode build (RFC-CORE-012).
+
+        ``None`` for host builds; otherwise the backend's
+        ``network_posture`` ledger (``enforced_by``, tier switches, ``dns``,
+        ``unix_sockets``).
+        """
+        return getattr(self, "_sandbox_network", None)
+
     def _validate_sandbox_risk_posture(self) -> None:
         """No isolation + relaxed hard-deny severities requires explicit ack.
 
@@ -764,6 +774,7 @@ class AgentBuilder:
             "subprocess_only" if backend_posture == "subprocess_only" or host_routed else "full"
         )
         self._sandbox_posture = posture
+        self._sandbox_network = getattr(sandbox_backend, "network_posture", None)
         host_tools = sorted(n for n, p in placements.items() if p in ("host", "shuttle"))
         logger.info(
             "[Init] Sandbox posture: %s (engine: %s); host-process tools: %s",
@@ -771,6 +782,8 @@ class AgentBuilder:
             getattr(sandbox_backend, "tier", "unknown"),
             ", ".join(host_tools) or "(none)",
         )
+        if self._sandbox_network is not None:
+            logger.info("[Init] Sandbox network posture: %s", self._sandbox_network)
 
     @staticmethod
     def _tool_name(tool: Any) -> str:

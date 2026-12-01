@@ -1,7 +1,8 @@
 # os_sandbox Backend (Local OS Primitives)
 
-**Status**: implemented (v2 — read-side parity, bounded capture, orphan
-cleanup). Design record and integrator guide for
+**Status**: implemented (v3 — network access tiers per RFC-CORE-012; v2 —
+read-side parity, bounded capture, orphan cleanup). Design record and
+integrator guide for
 `OsLocalSandbox` — the sandbox backend that gives the agent's shell plane a
 real OS-level isolation boundary on hosts **without hardware virtualization**
 (no `/dev/kvm`, no nested virtualization). macOS uses Seatbelt
@@ -9,6 +10,7 @@ real OS-level isolation boundary on hosts **without hardware virtualization**
 deny-list (full tier) or Landlock (declared degraded tier).
 
 Design: [RFC-CORE-011](../../../.platonic/specs/coreagent/RFC-CORE-011-os-local-sandbox-backend.md) ·
+Network tiers: [RFC-CORE-012](../../../.platonic/specs/coreagent/RFC-CORE-012-os-sandbox-network-tiers.md) ·
 Implementation guide: [IG-CORE-007](../../../.platonic/impl/coreagent/IG-CORE-007-os-local-sandbox-backend.md).
 
 Isolation-capability integration suite:
@@ -44,7 +46,7 @@ second OS** — guest paths are host paths and guest PIDs are host PIDs.
 
 | Platform | Tier | Mechanism | Posture |
 |---|---|---|---|
-| macOS | `seatbelt` (only) | `sandbox-exec` profile: `(deny default)`, narrow read (bwrap-parity set), narrow write, no network | `full` |
+| macOS | `seatbelt` (only) | `sandbox-exec` profile: `(deny default)`, narrow read (bwrap-parity set), narrow write, network per the tier policy (§6: default public-only) | `full` |
 | Linux | `bwrap` (full) | mount-ns (`--bind` ws, `--ro-bind` system trees, `--tmpfs /tmp`, `--dev`, `--unshare-net`) + in-namespace launcher: `PR_SET_NO_NEW_PRIVS` → seccomp deny-list → `exec` | `full` |
 | Linux | `landlock` (degraded) | Landlock ruleset: read/write confined to workspace + scratch, read-only on system trees | `subprocess_only` |
 
@@ -72,6 +74,9 @@ The profile is regenerated per session from the template:
 (allow file-read-data (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null"))
 (allow file-write* (subpath "<resolved workspace>") (subpath "<resolved scratch>"))
 (allow file-write-data (literal "/dev/null"))
+…network clauses per the resolved policy (§6; the default adds
+(allow network-outbound) + (deny network-outbound (remote ip "localhost:*"))
++ the resolver UDS allow)…
 ```
 
 - **Reads are narrowed to the bwrap-parity set** (`_SEATBELT_READ_TREES`):
@@ -86,7 +91,10 @@ The profile is regenerated per session from the template:
   (firmlink resolution: `/tmp` → `/private/tmp`, `/var` → `/private/var` —
   unresolved subpath literals never match, seatbelt checks the resolved
   path).
-- **Network and signals** are denied by the root `(deny default)` rule.
+- **Network** follows the resolved policy (§6): the default posture is
+  public-only — a broad `network-outbound` allow with loopback denied via
+  the `localhost:*` host filter. **Signals** are denied by the root
+  `(deny default)` rule.
 - `/dev/null` write-data is allowed so standard redirects keep working;
   `/dev/urandom`/`/dev/random` are readable because interpreters seed from
   them at startup (`_Py_HashRandomization_Init`).
@@ -173,15 +181,63 @@ spawned `python3` can load its `pyvenv.cfg`. No filesystem view, no network
 restriction, no process isolation — hence opt-in (`allow_degraded`) and
 always reported as `sandbox_posture = subprocess_only`.
 
-## 6. Environment and credentials
+## 6. Environment, credentials, and network tiers
 
 The child env is constructed from an exact allowlist
 (`env_allowlist`, default `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`,
 `TMPDIR`, `HOME`) with two overrides: `HOME` = workspace root, `TMPDIR` =
 session scratch. No wholesale inheritance: host-env secrets outside the
-allowlist never cross the boundary. Network egress is default-deny on every
-tier; the egress relay is a follow-up spec and `egress.enabled=true` is a
-loud config-time failure today.
+allowlist never cross the boundary. No proxy variables
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) are ever injected — the egress
+relay is a follow-up spec (RFC-CORE-012 §5.10).
+
+### 6.1 Network access tiers (RFC-CORE-012)
+
+Outbound network is configured through
+`sandbox.backend.os_sandbox.network` — three orthogonal boolean switches
+(`loopback` / `local_network` / `public`), an offline shortcut
+(`network: false`), per-port loopback narrowing (`loopback_ports`), and a
+UDS path allowlist (`unix_sockets`). The **default (key omitted) is
+public-only**: public internet reachable, loopback denied, DNS resolves.
+
+What each tier enforces is bounded by the platform, and the boundary is
+**probed, not assumed** (macOS 26, `sandbox-exec`):
+
+- **Seatbelt (macOS)**: network filters are host-granular — `(remote ...)`
+  addresses are `host:port`, and the host part accepts only `*` or
+  `localhost` (CIDR/range filters do not exist; `localhost` covers the
+  IPv4 and IPv6 loopback). Consequently:
+  - `loopback` / `loopback_ports` are enforced exactly
+    (`localhost:*` allow, or per-port `localhost:PORT` allows; under
+    `public`, a `localhost:*` deny is re-allowed per port by the
+    most-specific-wins rule, order-independent).
+  - `public` is enforced as a broad allow with loopback denied per its
+    switch. **Known limitation, reported in the posture**: private
+    ranges, link-local, and cloud metadata endpoints (`169.254.169.254`)
+    cannot be addressed and remain reachable — range-selective policy is
+    relay-RFC territory.
+  - `local_network: true` is a **loud config error** (inexpressible; the
+    remediation text names the constraint and the follow-up).
+- **bwrap (Linux)**: the `--unshare-net` netns is the structural
+  loopback-only tier. An omitted key accepts it (posture reports the
+  structural state); any explicitly-written network configuration is a
+  loud config error.
+- **Landlock (Linux)**: no network boundary — any explicitly-written
+  network configuration is a loud config error; the omitted key keeps the
+  full host network and the posture reports `enforced_by: uncontrolled`.
+
+Unix-domain sockets are denied by default across tiers; only
+`unix_sockets` allowlisted paths connect (on macOS the resolver socket
+`/var/run/mDNSResponder` is auto-allowed under the public tier so DNS
+follows it). The network posture ledger
+(`OsLocalSandbox.network_posture`, logged by the agent builder) reports
+the enforced switches, `dns`, `enforced_by`, and a `limitations` tuple
+naming what the platform grammar leaves reachable.
+
+The `domains` field is reserved: a non-null value is a loud error naming
+the relay follow-up RFC. The RFC-CORE-011 placeholder `egress` key is
+deleted — a config carrying it fails validation with a migration message
+pointing at `network`.
 
 ## 7. Workspace binding
 
@@ -234,8 +290,15 @@ sandbox:
       allow_degraded: false      # gate for the Landlock tier
       default_timeout: 120
       env_allowlist: [PATH, LANG, LC_ALL, LC_CTYPE, TERM, TMPDIR, HOME]
-      egress:
-        enabled: false           # must stay false (relay is a follow-up)
+      network:                   # omitted → public-only (loopback denied, DNS on)
+        loopback: false            # local machine (127.0.0.0/8 + ::1)
+        loopback_ports: null       # [11434] narrows loopback to listed ports
+        local_network: false       # inexpressible on Seatbelt → loud error
+        public: true               # broad allow; loopback denied per its switch
+        domains: null              # reserved → non-null is a loud error (relay RFC)
+        unix_sockets: []           # UDS path allowlist, default deny
+      # network: false            # one-line offline shortcut (all switches off)
+      # network: true             # one-line public-only shortcut (the defaults)
 ```
 
 ## 11. Output capture and process lifecycle
@@ -260,8 +323,13 @@ documented residual gap.
 
 ## 12. Limitations
 
-- **No egress relay yet** — network is default-deny with no approved-egress
-  path (RFC-CORE-011 §5.5 defines the seam; the proxy is follow-up).
+- **No egress relay yet** — domain-level allowlisting, subnet-selective
+  policy, and resolve-after-approval are follow-up (RFC-CORE-012 §2.2);
+  the `domains` field is reserved for it.
+- **Seatbelt host-granularity residual** (§6.1): with `public` enabled,
+  private ranges, link-local, and cloud metadata endpoints stay reachable
+  (the filter grammar cannot address them) — reported in the posture
+  `limitations`, not silently assumed safe.
 - **Landlock tier** is file-access denial only — no filesystem view, no
   network or process isolation.
 - **Hard-crash orphans on seatbelt/landlock** (§11): a SIGKILL of the host
