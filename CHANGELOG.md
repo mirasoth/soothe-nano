@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.5] - 2026-12-01
+
+### Changed
+- `run_python` no longer executes snippets inside the agent interpreter. Every call now runs a fresh one-shot `python3` subprocess (host mode previously used an in-process `exec` REPL; sandbox/guest mode already used the subprocess shape, so behavior is now uniform). A snippet calling `exit`/`sys.exit` — which under in-process execution raised `SystemExit` into the daemon worker's asyncio loop, collapsed the agent stream as a phantom cancellation ("Agent stream hit an unexpected cancellation"), and mislabeled the goal `user_cancelled` — now just makes the child exit nonzero and the tool returns `Error: snippet exited with code N`. Host-state hazards (snippet mutating `sys.modules`, reassigning `sys.stdout/stderr`, uncaught `SystemExit`) are structurally gone. Trade-off: state no longer persists across calls (documented in the tool description); snippets must define everything they need within one call. Nonzero exit codes are now reported for the sandbox path too (previously only stdout was returned).
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.4...v2.1.5
+
 ## [2.1.4] - 2026-11-30
 
 ### Changed
