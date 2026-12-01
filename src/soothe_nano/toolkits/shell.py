@@ -16,11 +16,10 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
 from typing import Annotated, Any, Protocol
 
 from langchain_core.callbacks.manager import (
@@ -941,122 +940,85 @@ def _sanitize_python_repl_input(query: str) -> str:
     return query
 
 
-def _restore_host_modules(snapshot: Mapping[str, ModuleType]) -> None:
-    """Revert ``sys.modules`` damage done by a REPL snippet.
-
-    The REPL shares the host interpreter, so a snippet doing
-    ``sys.modules[name] = stub`` (or ``del sys.modules[name]``) for an
-    already-imported module would otherwise poison every later import in the
-    worker process for its remaining lifetime (e.g. stubbing ``httpx`` breaks
-    litellm/openai client construction). Genuine imports made by the snippet
-    (modules backed by an import spec) are kept: REPL imports persist across
-    calls by design. Spec-less ``ModuleType`` stubs added by the snippet are
-    removed so fake modules never outlive the call that created them.
-    """
-    replaced = [
-        name
-        for name, module in sys.modules.items()
-        if name in snapshot and module is not snapshot[name]
-    ]
-    deleted = [name for name in snapshot if name not in sys.modules]
-    added_stubs = [
-        name
-        for name, module in sys.modules.items()
-        if name not in snapshot and module.__spec__ is None and type(module) is ModuleType
-    ]
-    if not replaced and not deleted and not added_stubs:
-        return
-    logger.warning(
-        "run_python snippet mutated sys.modules; restoring host state "
-        "(replaced=%s deleted=%s stubs_removed=%s)",
-        replaced,
-        deleted,
-        added_stubs,
-    )
-    for name in replaced:
-        sys.modules[name] = snapshot[name]
-    for name in deleted:
-        sys.modules[name] = snapshot[name]
-    for name in added_stubs:
-        sys.modules.pop(name, None)
-
-
-class _SoothePythonREPL:
-    """In-process Python REPL with an isolated globals namespace."""
-
-    def __init__(self) -> None:
-        self.globals: dict[str, Any] = {"__name__": "__soothe_repl__"}
-        self.locals: dict[str, Any] | None = None
-
-    def run(self, command: str) -> str:
-        """Execute ``command`` and return captured stdout/stderr (or ``repr(exc)``)."""
-        from io import StringIO
-
-        modules_snapshot = dict(sys.modules)
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        sys.stdout = out_buf = StringIO()
-        sys.stderr = err_buf = StringIO()
-        try:
-            exec(_sanitize_python_repl_input(command), self.globals, self.locals)  # noqa: S102
-            result = out_buf.getvalue()
-            err = err_buf.getvalue()
-            if err:
-                result = f"{result}\n{err}" if result else err
-            return result
-        except Exception as exc:
-            return repr(exc)
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            _restore_host_modules(modules_snapshot)
-
-
-def _soothe_python_repl() -> _SoothePythonREPL:
-    """Isolated REPL globals (not the importing module's ``globals()``)."""
-    return _SoothePythonREPL()
+_PY_HEREDOC_MARKER = "PY_EOF"
+"""Reserved heredoc delimiter for one-shot ``python3`` snippet execution."""
 
 
 class RunPythonREPLTool(BaseTool):
-    """Persistent in-process ``run_python`` REPL tool.
+    """One-shot ``run_python`` tool: every call runs a fresh ``python3`` process.
 
-    Uses an isolated namespace; state persists for the lifetime of this tool
-    instance (reset when the agent tool catalog is rebuilt).
+    Snippets never execute inside the agent interpreter, so model code calling
+    ``sys.exit``/``exit`` (or mutating ``sys.modules``, ``sys.stdout``, ...)
+    can only affect its own child process — it cannot abort the agent's
+    asyncio loop or poison host state. This matches the sandbox-mode execution
+    shape; the executor only decides where the child process runs (guest vs
+    host). State therefore does NOT persist across calls.
     """
 
     name: str = "run_python"
     description: str = (
-        "Execute Python code in a persistent Python REPL. "
-        "Variables and imports persist across calls on the same tool instance "
-        "(reset when the agent tool catalog is rebuilt). "
+        "Execute Python code in a fresh interpreter process. "
+        "State does NOT persist between calls: define everything a snippet "
+        "needs within the same call (imports, variables, file contents). "
         "Parameters: code (required). Use print(...) to display values."
     )
     args_schema: type[BaseModel] = RunPythonInput
-    python_repl: _SoothePythonREPL = Field(default_factory=_soothe_python_repl)
     sanitize_input: bool = True
     executor: Any = Field(
         default=None,
         description="CommandExecutor; sandbox mode runs python3 in the guest",
     )
-    timeout: int = Field(default=DEFAULT_EXECUTE_TIMEOUT, description="Guest run_python timeout")
+    timeout: int = Field(default=DEFAULT_EXECUTE_TIMEOUT, description="run_python timeout")
+
+    def _heredoc_command(self, code: str) -> str | None:
+        """Build the one-shot ``python3`` heredoc command (None on marker clash)."""
+        if _PY_HEREDOC_MARKER in code:  # would terminate the heredoc early
+            return None
+        return f"python3 - <<'{_PY_HEREDOC_MARKER}'\n{code}\n{_PY_HEREDOC_MARKER}"
+
+    def _format_outcome(self, outcome: Any, actual_timeout: int) -> str:
+        """Model-facing formatting shared by the host and sandbox paths."""
+        stdout: str = outcome.stdout or ""
+        if outcome.timed_out:
+            return f"Error: Python execution timed out after {actual_timeout}s."
+        if outcome.error is not None:
+            return outcome.error if outcome.error.startswith("Error") else f"Error: {outcome.error}"
+        if outcome.exit_code not in (None, 0):
+            note = f"Error: snippet exited with code {outcome.exit_code}"
+            if outcome.exit_code == 1 and not stdout:
+                note += (
+                    " (uncaught exception, or an exit/sys.exit call — "
+                    "run_python cannot exit the agent; return results via print)"
+                )
+            return f"{note}\n{stdout}" if stdout else note
+        return stdout
 
     def _run_in_sandbox(self, code: str) -> Any:
         """Run the snippet as a one-shot guest ``python3`` heredoc process."""
+        command = self._heredoc_command(code)
+        if command is None:
+            return f"Error: code contains the reserved heredoc marker {_PY_HEREDOC_MARKER}"
         root = self.executor.workspace_root
-        if "PY_EOF" in code:  # would terminate the heredoc early
-            return "Error: code contains the reserved heredoc marker PY_EOF"
-        command = f"python3 - <<'PY_EOF'\n{code}\nPY_EOF"
         actual_timeout = clamp_execute_timeout(self.timeout)
         try:
             outcome = self.executor.run(command, cwd=root, timeout=actual_timeout)
         except Exception as e:
             logger.exception("Sandbox python execution failed")
             return f"Error executing command: {e}"
-        if outcome.timed_out:
-            return f"Error: Python execution timed out after {actual_timeout}s."
-        if outcome.error is not None:
-            return outcome.error if outcome.error.startswith("Error") else f"Error: {outcome.error}"
-        return outcome.stdout
+        return self._format_outcome(outcome, actual_timeout)
+
+    def _run_host(self, code: str) -> Any:
+        """Run the snippet as a one-shot host ``python3`` heredoc process."""
+        command = self._heredoc_command(code)
+        if command is None:
+            return f"Error: code contains the reserved heredoc marker {_PY_HEREDOC_MARKER}"
+        actual_timeout = clamp_execute_timeout(self.timeout)
+        try:
+            outcome = HostShellExecutor().run(command, cwd=None, timeout=actual_timeout)
+        except Exception as e:
+            logger.exception("Host python execution failed")
+            return f"Error executing command: {e}"
+        return self._format_outcome(outcome, actual_timeout)
 
     def _run(
         self,
@@ -1067,7 +1029,7 @@ class RunPythonREPLTool(BaseTool):
             code = _sanitize_python_repl_input(code)
         if self.executor is not None and self.executor.workspace_root is not None:
             return self._run_in_sandbox(code)
-        return self.python_repl.run(code)
+        return self._run_host(code)
 
     async def _arun(
         self,
@@ -1078,7 +1040,7 @@ class RunPythonREPLTool(BaseTool):
             code = _sanitize_python_repl_input(code)
         if self.executor is not None and self.executor.workspace_root is not None:
             return await run_in_executor(None, self._run_in_sandbox, code)
-        return await run_in_executor(None, self.python_repl.run, code)
+        return await run_in_executor(None, self._run_host, code)
 
 
 class RunBackgroundInput(BaseModel):

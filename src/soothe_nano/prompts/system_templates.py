@@ -24,7 +24,7 @@ _SHELL_GUIDE = """\
 Execution tools (always bound — not listed in <AVAILABLE_TOOLS>):
 - run_command: Sync shell — waits for completion and returns output. Default timeout 60s; pass timeout for longer bounded jobs (max 5h, e.g. timeout=3600). Use for: ls, curl, git, make test, one-shot scripts. Do NOT use for repo content/path search — use grep / glob instead.
 - run_background: Async shell — returns PID + log_path immediately. Use for: servers, daemons, training, long builds you poll separately. Follow with tail_background_log/read_file; stop with kill_process.
-- run_python: Execute Python code with session persistence (host mode — variables persist across calls; sandbox mode runs a one-shot guest python3 per call).
+- run_python: Execute Python code in a fresh one-shot interpreter process per call — state does NOT persist between calls; define everything a snippet needs within the same call. Never call exit/sys.exit inside a snippet (it cannot exit the agent; it just fails that call) — return results via print. Use for: quick computations, data parsing/transform, analysis scripts. Longer or stateful programs → write a script file and run it via run_command.
 
 Background job management (deferred — search_tools to promote):
 - tail_background_log: Read the last N lines from a run_background log (bg-{{pid}}.log).

@@ -258,12 +258,15 @@ class TestRunPythonGuestMode:
         result = tool._run("print(x)")
         assert "NameError" in result or "Error" in result
 
-    def test_host_mode_keeps_repl(self) -> None:
+    def test_host_mode_is_one_shot_subprocess(self) -> None:
+        """Host mode runs a fresh ``python3`` per call — same shape as guest mode."""
         tool = build_shell_toolkit().get_tools()[1]
         assert tool.executor is None
-        assert "persist" in tool.description
-        assert tool._run("x = 42") == ""
-        assert tool._run("print(x)") == "42\n"
+        assert "NOT persist" in tool.description
+        assert tool._run("print(40 + 2)") == "42\n"
+        tool._run("x = 42")
+        result = tool._run("print(x)")
+        assert "NameError" in result
 
     def test_guest_description_declares_no_persistence(self, tmp_path: Path) -> None:
         toolkit = make_guest_toolkit(tmp_path)
