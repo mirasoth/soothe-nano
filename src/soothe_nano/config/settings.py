@@ -37,7 +37,6 @@ from soothe_nano.config.models import (
     ProgressiveToolsConfig,
     ReportOutputConfig,
     RouterProfile,
-    SandboxConfig,
     SecurityConfig,
     SubagentConfig,
     ToolsConfig,
@@ -182,6 +181,19 @@ class SootheConfig(BaseSettings):
     """
 
     model_config = SettingsConfigDict(env_prefix="SOOTHE_", extra="ignore")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_sandbox_key(cls, data: Any) -> Any:
+        """RFC-CORE-013 hard cut: the sandbox block moved under security."""
+        if isinstance(data, dict) and "sandbox" in data:
+            msg = (
+                "the top-level sandbox: block was moved under security: by the "
+                "RFC-CORE-013 hard cut — rewrite it as security.sandbox: "
+                "(network policy now lives at security.sandbox.network)"
+            )
+            raise ValueError(msg)
+        return data
 
     _llm_factory: Any = None  # LLMFactory instance (lazy-initialized)
 
@@ -510,10 +522,6 @@ class SootheConfig(BaseSettings):
 
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     """Tool group configurations. Each tool can be enabled/disabled and configured."""
-
-    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
-    """Sandbox-mode tool placement policy; consulted only when a sandbox
-    backend is injected into the agent build."""
 
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     """MCP server configurations. Server names must be unique."""

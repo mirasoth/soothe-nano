@@ -59,8 +59,9 @@ class TestResolvePlacement:
 
     def test_config_override_wins(self) -> None:
         class Cfg:
-            class sandbox:  # noqa: N801 - simple namespace stand-in
-                placement_overrides = {"read_file": "host", "no_such_tool_xyz": "shuttle"}
+            class security:  # noqa: N801 - simple namespace stand-in (RFC-CORE-013)
+                class sandbox:  # noqa: N801
+                    placement_overrides = {"read_file": "host", "no_such_tool_xyz": "shuttle"}
 
         assert resolve_placement("read_file", config=Cfg()) == PLACEMENT_HOST
         # Override can even rescue a registry miss.
@@ -185,9 +186,10 @@ class TestShuttleAdapter:
             path: str
 
         class Cfg:
-            class sandbox:  # noqa: N801
-                max_shuttle_bytes = 4
-                placement_overrides: dict[str, str] = {}
+            class security:  # noqa: N801 - RFC-CORE-013 relocation
+                class sandbox:  # noqa: N801
+                    max_shuttle_bytes = 4
+                    placement_overrides: dict[str, str] = {}
 
         class FakeBackend:
             def download_files(self, paths: list[str]):

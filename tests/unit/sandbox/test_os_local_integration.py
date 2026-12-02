@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from soothe_nano.config.models import OsLocalSandboxConfig, OsNetworkConfig
+from soothe_nano.config.models import NetworkPolicyConfig, OsLocalSandboxConfig
 from soothe_nano.sandbox.os_local import (
     OsLocalSandbox,
     _probe_bwrap,
@@ -35,9 +35,14 @@ requires_bwrap = pytest.mark.skipif(not _HAS_BWRAP, reason="bubblewrap tier unav
 requires_landlock = pytest.mark.skipif(not _HAS_LANDLOCK, reason="Landlock tier unavailable")
 
 
-def _sandbox(tmp_path: Path, **config_kwargs: object) -> OsLocalSandbox:
+def _sandbox(
+    tmp_path: Path,
+    *,
+    network: NetworkPolicyConfig | None = None,
+    **config_kwargs: object,
+) -> OsLocalSandbox:
     cfg = OsLocalSandboxConfig(workspace_root=str(tmp_path), **config_kwargs)
-    return OsLocalSandbox(cfg)
+    return OsLocalSandbox(cfg, network=network)
 
 
 def _in_sandbox_python() -> str:
@@ -122,7 +127,10 @@ class TestSeatbeltIntegration:
                 "except OSError as exc:\n"
                 "    print('BLOCKED', exc)\n"
             )
-            sandbox = _sandbox(tmp_path, network=OsNetworkConfig(loopback=True, public=False))
+            sandbox = _sandbox(
+                tmp_path,
+                network=NetworkPolicyConfig(classes={"loopback": "allow", "public": "deny"}),
+            )
             response = sandbox.execute(
                 f"{shlex.quote(_in_sandbox_python())} -c {shlex.quote(code)}"
             )
@@ -157,7 +165,11 @@ class TestSeatbeltIntegration:
                 "        print('BLOCKED', port)\n"
             )
             sandbox = _sandbox(
-                tmp_path, network=OsNetworkConfig(loopback=True, loopback_ports=[port])
+                tmp_path,
+                network=NetworkPolicyConfig(
+                    classes={"loopback": "allow", "public": "allow"},
+                    loopback_ports=[port],
+                ),
             )
             response = sandbox.execute(
                 f"{shlex.quote(_in_sandbox_python())} -c {shlex.quote(code)}"

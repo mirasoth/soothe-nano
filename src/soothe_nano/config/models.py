@@ -617,7 +617,6 @@ class ArcBoxBackendConfig(BaseModel):
             Required.
         vcpus: Per-sandbox vCPU allocation.
         mem_mib: Per-sandbox memory in MiB.
-        network: Guest network egress. ``False`` (default) isolates the guest.
         workspace_root: Guest path used as the default command cwd.
         default_timeout: Fallback ``execute`` timeout in seconds.
         connect_timeout: Seconds to wait for the first ``connect``.
@@ -636,10 +635,25 @@ class ArcBoxBackendConfig(BaseModel):
     """
 
     type: Literal["arcbox"] = Field(default="arcbox")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_network_keys(cls, data: Any) -> Any:
+        """RFC-CORE-013 hard cut: network policy moved to security.sandbox.network."""
+        if isinstance(data, dict) and ("network" in data or "egress" in data):
+            key = "network" if "network" in data else "egress"
+            msg = (
+                f"sandbox.backend.arcbox.{key} was removed by the RFC-CORE-013 hard "
+                "cut — the guest NIC is now derived from the negotiated plan; write "
+                "the policy under security.sandbox.network "
+                "(classes: {public: allow} for a guest NIC, omitted for an isolated guest)"
+            )
+            raise ValueError(msg)
+        return data
+
     image: str = Field(...)
     vcpus: int = Field(default=2, ge=1)
     mem_mib: int = Field(default=2048, ge=128)
-    network: bool = Field(default=False)
     workspace_root: str = Field(default="/workspace")
     default_timeout: int = Field(default=120, ge=1)
     connect_timeout: float = Field(default=60.0, ge=1.0)
@@ -662,48 +676,153 @@ _OS_SANDBOX_DEFAULT_ENV_ALLOWLIST = (
 )
 
 
-class OsNetworkConfig(BaseModel):
-    """Network-access policy for the os_sandbox backend (RFC-CORE-012).
+_NetworkClassName = Literal["loopback", "lan", "public", "metadata", "multicast"]
+_NetworkRuleName = Literal["allow", "deny", "unmanaged"]
 
-    Three orthogonal boolean switches plus refinement fields. The field
-    defaults are the RFC defaults (public-only): public egress on, loopback
-    and local network denied.
+_NETWORK_CLASS_NAMES: tuple[_NetworkClassName, ...] = (
+    "loopback",
+    "lan",
+    "public",
+    "metadata",
+    "multicast",
+)
+
+
+class RelayWiring(BaseModel):
+    """Egress-relay wiring (RFC-CORE-013 §5.4) — wiring only, never policy.
 
     Args:
-        loopback: Allow connections to the local machine (127/8, ::1).
-        loopback_ports: Optional port allowlist narrowing the loopback tier
-            (credential-bearing surface). ``None`` = all ports.
-        local_network: Allow private/link-local ranges (cloud metadata
-            endpoints are denied in every tier regardless).
-        public: Allow everything else (the public internet).
-        domains: Reserved for the egress relay RFC — a non-null value is a
-            loud config-time failure, never a silent no-op. The relay RFC
-            will define ``public: true, domains: [...]``.
-        unix_sockets: Explicit Unix-domain-socket path allowlist; default
-            deny. Only the Seatbelt tier supports it (bwrap /run is not
-            bound into the namespace).
+        transport: Client transport to the relay sidecar.
+        socket: Unix-domain socket the relay listens on (inside the sandbox
+            mount namespace).
+        shim: Path of the LD_PRELOAD connect/getaddrinfo shim, visible in
+            the namespace.
+        fail_closed: When false, a failed creation-time healthcheck
+            downgrades to a warning — never to direct egress.
     """
 
-    loopback: bool = Field(default=False)
-    loopback_ports: list[int] | None = Field(default=None)
-    local_network: bool = Field(default=False)
-    public: bool = Field(default=True)
-    domains: list[str] | None = Field(default=None)
-    unix_sockets: list[str] = Field(default_factory=list)
+    transport: Literal["uds", "http_proxy", "socks5"] = Field(default="uds")
+    socket: str = Field(...)
+    shim: str = Field(...)
+    fail_closed: bool = Field(default=True)
+
+
+class ExternalEnforcement(BaseModel):
+    """Externally enforced policy attestation (RFC-CORE-013 §5.11).
+
+    Args:
+        provider: What enforces the policy outside this process.
+        attestation_ref: Rendered external policy artifact (template path
+            plus content digest). A deployment claim, not a runtime proof.
+        verification: Evidence level for the claim.
+        deny_cidrs: The CIDRs the external artifact denies (must agree with
+            the denied classes; validated at chart-render time).
+    """
+
+    provider: Literal["network_policy", "cni", "kata_vm"] = Field(...)
+    attestation_ref: str = Field(...)
+    verification: Literal["static", "probed", "runtime"] = Field(default="static")
+    deny_cidrs: list[str] = Field(default_factory=list)
+
+
+class NetworkEnforcement(BaseModel):
+    """Enforcement wiring (RFC-CORE-013 §5.4): which mechanism, where.
+
+    Args:
+        mode: ``auto`` picks the best declared-and-healthy mechanism (never
+            conjuring an external attestation); the explicit values pin one.
+        relay: Relay wiring — required with ``mode: relay``.
+        external: External attestation — required with ``mode: external``.
+    """
+
+    mode: Literal["auto", "native", "relay", "external"] = Field(default="auto")
+    relay: RelayWiring | None = Field(default=None)
+    external: ExternalEnforcement | None = Field(default=None)
 
     @model_validator(mode="after")
-    def _validate_reserved_and_ports(self) -> OsNetworkConfig:
-        if self.domains is not None:
+    def _validate_mode_blocks(self) -> NetworkEnforcement:
+        if self.relay is not None and self.mode != "relay":
             msg = (
-                "sandbox.backend.os_sandbox.network.domains is reserved for the egress "
-                "relay RFC (public: true, domains: [...]) — domain-level allowlisting "
-                "is not implemented yet"
+                "security.sandbox.network.enforcement.relay is a dead key with "
+                f"enforcement.mode={self.mode!r} — set mode: relay or drop the block"
             )
             raise ValueError(msg)
-        if self.loopback_ports is not None and not self.loopback:
+        if self.external is not None and self.mode != "external":
             msg = (
-                "sandbox.backend.os_sandbox.network.loopback_ports requires "
-                "network.loopback=true (contradiction otherwise)"
+                "security.sandbox.network.enforcement.external is a dead key with "
+                f"enforcement.mode={self.mode!r} — set mode: external or drop the block"
+            )
+            raise ValueError(msg)
+        if self.mode == "relay" and self.relay is None:
+            msg = "enforcement.mode=relay requires enforcement.relay wiring"
+            raise ValueError(msg)
+        if self.mode == "external" and self.external is None:
+            msg = "enforcement.mode=external requires enforcement.external attestation"
+            raise ValueError(msg)
+        return self
+
+
+class NetworkPolicyConfig(BaseModel):
+    """Network-access policy — ``security.sandbox.network`` (RFC-CORE-013).
+
+    Backend-neutral intent: the operator writes *what* may be reached, never
+    *how* it is enforced. An object only — there is no boolean shortcut and
+    no ``schema`` version field (hard cut). Unnamed classes are ``unmanaged``
+    ("no opinion"); the class formerly named ``local_network`` is ``lan``.
+
+    Args:
+        classes: Per-class rules. A class the operator does not name is
+            ``unmanaged`` — it contributes no intent and therefore no gap.
+        loopback_ports: Optional port allowlist narrowing the loopback class
+            (credential-bearing surface). ``None`` = all ports. Only valid
+            with ``loopback: allow``.
+        domains: Hostname allowlist — only name-filtering mechanisms (the
+            relay) can enforce it; elsewhere it is a loud capability error.
+        unix_sockets: Explicit Unix-domain-socket path allowlist; default
+            deny.
+        dns: ``auto`` follows the mechanism (relay / native public resolver /
+            none). Explicit values are capability-checked at construction.
+        strict: ``auto`` (default) infers strictness from whether a policy
+            was written: any written block is binding (a written ``deny``
+            that cannot be enforced is an error, not a gap); write
+            ``strict: false`` to accept reported gaps.
+        enforcement: Wiring for relay / external mechanisms — never policy.
+    """
+
+    classes: dict[_NetworkClassName, _NetworkRuleName] = Field(default_factory=dict)
+    loopback_ports: list[int] | None = Field(default=None)
+    domains: list[str] | None = Field(default=None)
+    unix_sockets: list[str] = Field(default_factory=list)
+    dns: Literal["auto", "resolver", "relay", "none"] = Field(default="auto")
+    strict: Literal["auto", True, False] = Field(default="auto")
+    enforcement: NetworkEnforcement = Field(default_factory=NetworkEnforcement)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_boolean_shortcut(cls, data: Any) -> Any:
+        if data is not None and not isinstance(data, dict):
+            msg = (
+                "security.sandbox.network must be a policy object — a policy is "
+                "written by naming classes, e.g. "
+                "network: {classes: {public: allow}} (boolean shortcuts were "
+                "removed by the RFC-CORE-013 hard cut)"
+            )
+            raise ValueError(msg)
+        return data
+
+    @model_validator(mode="after")
+    def _validate_rules(self) -> NetworkPolicyConfig:
+        if self.loopback_ports is not None and self.classes.get("loopback") != "allow":
+            msg = (
+                "security.sandbox.network.loopback_ports requires "
+                "classes.loopback: allow (contradiction otherwise)"
+            )
+            raise ValueError(msg)
+        if self.dns == "resolver" and self.classes.get("public") == "deny":
+            msg = (
+                "security.sandbox.network.dns=resolver contradicts "
+                "classes.public: deny — the resolver socket would be an egress "
+                "path the policy denies"
             )
             raise ValueError(msg)
         return self
@@ -728,15 +847,6 @@ class OsLocalSandboxConfig(BaseModel):
         default_timeout: Fallback ``execute`` timeout in seconds.
         env_allowlist: Exact environment keys the child may receive; secrets
             outside the allowlist never cross the sandbox boundary.
-        network: Outbound network policy (RFC-CORE-012). Three forms unfold
-            to the same field set: ``false`` → offline (every switch off),
-            ``true`` → the RFC defaults (public-only), an
-            :class:`OsNetworkConfig` object → explicit contract. Omitted
-            (``None``) → tier default: Seatbelt applies the RFC defaults
-            (public-only profile); bwrap keeps the structural loopback-only
-            netns; Landlock keeps no network boundary (uncontrolled).
-            Explicitly-written requests on bwrap/Landlock are loud
-            configuration errors — those tiers cannot enforce them.
     """
 
     type: Literal["os_sandbox"] = Field(default="os_sandbox")
@@ -747,32 +857,21 @@ class OsLocalSandboxConfig(BaseModel):
     env_allowlist: list[str] = Field(
         default_factory=lambda: list(_OS_SANDBOX_DEFAULT_ENV_ALLOWLIST)
     )
-    network: bool | OsNetworkConfig | None = Field(default=None)
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_legacy_egress_key(cls, data: Any) -> Any:
-        """The RFC-CORE-011 ``egress`` placeholder is replaced by ``network``."""
-        if isinstance(data, dict) and "egress" in data:
+    def _reject_legacy_network_keys(cls, data: Any) -> Any:
+        """RFC-CORE-013 hard cut: network policy moved to security.sandbox.network."""
+        if isinstance(data, dict) and ("network" in data or "egress" in data):
+            key = "network" if "network" in data else "egress"
             msg = (
-                "sandbox.backend.os_sandbox.egress was replaced by the network "
-                "policy key (RFC-CORE-012) — move the policy to "
-                "sandbox.backend.os_sandbox.network"
+                f"sandbox.backend.os_sandbox.{key} was removed by the RFC-CORE-013 "
+                "hard cut — write the policy under security.sandbox.network "
+                "(boolean shortcuts and the local_network key are gone; the class "
+                "is named lan)"
             )
             raise ValueError(msg)
         return data
-
-    @field_validator("network", mode="after")
-    @classmethod
-    def _unfold_network_shortcut(
-        cls, value: bool | OsNetworkConfig | None
-    ) -> OsNetworkConfig | None:
-        """Boolean shortcuts unfold to the explicit object form at load."""
-        if value is True:
-            return OsNetworkConfig()
-        if value is False:
-            return OsNetworkConfig(loopback=False, local_network=False, public=False)
-        return value
 
 
 class SandboxBackendConfig(BaseModel):
@@ -870,6 +969,10 @@ class SandboxConfig(BaseModel):
             sandbox is disabled while ``security.hard_deny_severities``
             excludes ``"critical"`` — combining no isolation with relaxed
             hard denies must be a deliberate choice, never a silent default.
+        network: Backend-neutral network policy (RFC-CORE-013). ``None``
+            (omitted) means no operator intent: the backend keeps its
+            structural default and the posture reports
+            ``source: tier_default``.
     """
 
     enabled: bool = Field(default=False)
@@ -879,17 +982,20 @@ class SandboxConfig(BaseModel):
     max_shuttle_bytes: int = Field(default=32 * 1024 * 1024, gt=0)
     max_sandboxes: int | None = Field(default=8, ge=0)
     acknowledge_no_isolation: bool = Field(default=False)
+    network: NetworkPolicyConfig | None = Field(default=None)
 
     @model_validator(mode="after")
     def _validate_enabled_requires_backend(self) -> SandboxConfig:
-        """``enabled=true`` requires a ``backend`` config.
-
-        When ``enabled`` is false, the ``backend`` (including any
-        ``os_sandbox.network`` block) is ignored — operators may keep a
-        fully-configured backend in place and toggle only ``enabled``.
-        """
+        """``enabled=true`` requires a ``backend`` config; network needs one."""
         if self.enabled and self.backend is None:
             msg = "sandbox.enabled=true requires sandbox.backend config"
+            raise ValueError(msg)
+        if not self.enabled and self.network is not None:
+            msg = (
+                "network policy requires an engaged sandbox backend — "
+                "security.sandbox.enabled=false makes security.sandbox.network "
+                "a dead key; enable the sandbox or drop the network block"
+            )
             raise ValueError(msg)
         return self
 
@@ -2323,6 +2429,11 @@ class SecurityConfig(BaseModel):
     (a sandboxed backend running throwaway state); operator-configured
     `denied_paths` are relaxed the same way.
     """
+
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    """Sandbox tool-placement and backend configuration (RFC-CORE-013
+    relocated this block from the top-level ``sandbox:`` key so the
+    security-relevant surface lives under one section)."""
 
 
 # ---------------------------------------------------------------------------

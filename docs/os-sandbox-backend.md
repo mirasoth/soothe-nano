@@ -1,6 +1,6 @@
 # os_sandbox Backend (Local OS Primitives)
 
-**Status**: implemented (v3 — network access tiers per RFC-CORE-012; v2 —
+**Status**: implemented (v4 — unified network policy per RFC-CORE-013; v3 — network access tiers per RFC-CORE-012; v2 —
 read-side parity, bounded capture, orphan cleanup). Design record and
 integrator guide for
 `OsLocalSandbox` — the sandbox backend that gives the agent's shell plane a
@@ -10,7 +10,7 @@ real OS-level isolation boundary on hosts **without hardware virtualization**
 deny-list (full tier) or Landlock (declared degraded tier).
 
 Design: [RFC-CORE-011](../../../.platonic/specs/coreagent/RFC-CORE-011-os-local-sandbox-backend.md) ·
-Network tiers: [RFC-CORE-012](../../../.platonic/specs/coreagent/RFC-CORE-012-os-sandbox-network-tiers.md) ·
+Network policy: [RFC-CORE-013](../../../.platonic/specs/coreagent/RFC-CORE-013-unified-sandbox-network-policy.md) (supersedes [RFC-CORE-012](../../../.platonic/specs/coreagent/RFC-CORE-012-os-sandbox-network-tiers.md)) ·
 Implementation guide: [IG-CORE-007](../../../.platonic/impl/coreagent/IG-CORE-007-os-local-sandbox-backend.md).
 
 Isolation-capability integration suite:
@@ -188,56 +188,62 @@ The child env is constructed from an exact allowlist
 `TMPDIR`, `HOME`) with two overrides: `HOME` = workspace root, `TMPDIR` =
 session scratch. No wholesale inheritance: host-env secrets outside the
 allowlist never cross the boundary. No proxy variables
-(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) are ever injected — the egress
-relay is a follow-up spec (RFC-CORE-012 §5.10).
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) are injected on native tiers; in
+relay mode (RFC-CORE-013 §5.11) the sandbox adds only the relay wiring keys
+and `LD_PRELOAD` — mechanism wiring, not operator policy.
 
-### 6.1 Network access tiers (RFC-CORE-012)
+### 6.1 Unified network policy (RFC-CORE-013)
 
-Outbound network is configured through
-`sandbox.backend.os_sandbox.network` — three orthogonal boolean switches
-(`loopback` / `local_network` / `public`), an offline shortcut
-(`network: false`), per-port loopback narrowing (`loopback_ports`), and a
-UDS path allowlist (`unix_sockets`). The **default (key omitted) is
-public-only**: public internet reachable, loopback denied, DNS resolves.
+Outbound network is configured through **one backend-neutral intent object**,
+`security.sandbox.network`: a closed class registry (`loopback` / `lan` /
+`public` / `metadata` / `multicast`), three-state rules
+(`allow` / `deny` / `unmanaged`), refinements (`loopback_ports`, `domains`,
+`unix_sockets`, `dns`, `strict`), and an `enforcement` block that carries
+**wiring only** (relay socket/shim, external attestation). Unnamed classes
+are `unmanaged` — no opinion, no gap. An **omitted key** means no operator
+intent: the backend keeps its structural default (Seatbelt: public-only —
+public reachable, loopback denied, DNS resolves) and the posture says
+`source: tier_default`.
 
-What each tier enforces is bounded by the platform, and the boundary is
-**probed, not assumed** (macOS 26, `sandbox-exec`):
+Backends declare `NetworkCapabilities` as data after tier probing, and one
+pure `negotiate()` (in `sandbox/network.py`) filters infeasible mechanisms
+before ranking and emits the posture. A written `allow` with no feasible
+mechanism is fatal; a written `deny` the mechanism cannot enforce is a
+reported gap, and `strict: auto` (inferred `true` for any written policy)
+makes every gap fatal — a written rule is never silently weakened.
 
-- **Seatbelt (macOS)**: network filters are host-granular — `(remote ...)`
-  addresses are `host:port`, and the host part accepts only `*` or
-  `localhost` (CIDR/range filters do not exist; `localhost` covers the
-  IPv4 and IPv6 loopback). Consequently:
-  - `loopback` / `loopback_ports` are enforced exactly
-    (`localhost:*` allow, or per-port `localhost:PORT` allows; under
-    `public`, a `localhost:*` deny is re-allowed per port by the
-    most-specific-wins rule, order-independent).
-  - `public` is enforced as a broad allow with loopback denied per its
-    switch. **Known limitation, reported in the posture**: private
-    ranges, link-local, and cloud metadata endpoints (`169.254.169.254`)
-    cannot be addressed and remain reachable — range-selective policy is
-    relay-RFC territory.
-  - `local_network: true` is a **loud config error** (inexpressible; the
-    remediation text names the constraint and the follow-up).
-- **bwrap (Linux)**: the `--unshare-net` netns is the structural
-  loopback-only tier. An omitted key accepts it (posture reports the
-  structural state); any explicitly-written network configuration is a
-  loud config error.
-- **Landlock (Linux)**: no network boundary — any explicitly-written
-  network configuration is a loud config error; the omitted key keeps the
-  full host network and the posture reports `enforced_by: uncontrolled`.
+The platform boundary remains **probed, not assumed** (macOS 26):
 
-Unix-domain sockets are denied by default across tiers; only
-`unix_sockets` allowlisted paths connect (on macOS the resolver socket
-`/var/run/mDNSResponder` is auto-allowed under the public tier so DNS
-follows it). The network posture ledger
-(`OsLocalSandbox.network_posture`, logged by the agent builder) reports
-the enforced switches, `dns`, `enforced_by`, and a `limitations` tuple
-naming what the platform grammar leaves reachable.
+- **Seatbelt (macOS)**: `(remote ...)` hosts accept only `*` or
+  `localhost`, so `loopback` (incl. `loopback_ports`) and `public` are
+  enforced exactly, while `lan` / `metadata` / `multicast` are
+  **uncontrolled** — reachable under a broad public allow. A written
+  `lan: deny` is `NetworkPolicyUnenforceable` naming relay / `external`
+  as the satisfying mechanisms; `strict: false` accepts it with the gap
+  recorded in the posture.
+- **bwrap (Linux)**: `--unshare-net` yields the structural loopback-only
+  tier. With relay wiring declared and healthy, the relay mechanism
+  classifies and pins every destination, satisfying strict `lan: deny`
+  policies; without it, a written `public: allow` is unenforceable. The
+  relay sidecar/shim protocol is the flowjet egress-relay mechanism note.
+- **Landlock (Linux)**: no in-process network boundary. With
+  `enforcement.mode: external` and an `attestation_ref`, the policy is an
+  attested pod/VM claim (`verification: static`), never a runtime proof.
 
-The `domains` field is reserved: a non-null value is a loud error naming
-the relay follow-up RFC. The RFC-CORE-011 placeholder `egress` key is
-deleted — a config carrying it fails validation with a migration message
-pointing at `network`.
+Unix-domain sockets are denied by default; only `unix_sockets` allowlisted
+paths connect (the macOS resolver socket is auto-allowed on native public
+tiers). The posture ledger (`OsLocalSandbox.network_posture`) is a
+**two-column** record: `intent` vs `enforced` reachability facts
+(`allow` / `deny`, never `unmanaged`), plus `uncontrolled`, `gaps`,
+mechanism, scope, verification and `residual_risk`.
+
+`domains` is valid only on name-filtering mechanisms (`relay`); elsewhere
+it is a construction-time capability error. **Hard cut**: the top-level
+`sandbox:` block moved under `security.sandbox`, and the legacy
+`sandbox.backend.os_sandbox.network` / `backend.arcbox.network` / `egress`
+keys and boolean shortcuts are load-time migration errors naming the new
+location. There is no `schema` field, no dual-read window, and no
+compatibility aliases.
 
 ## 7. Workspace binding
 
@@ -255,9 +261,10 @@ reject escapes with `INVALID_PATH`.
   `OsSandboxCapabilityError` at construction — never host execution.
 - Builder-level: construction failures abort the agent build with the
   original error (the ArcBox-era silent host fallback is removed).
-- `sandbox.enabled=false` combined with `security.hard_deny_severities`
-  excluding `"critical"` requires `sandbox.acknowledge_no_isolation: true`
-  — the two risk-relaxing knobs must never combine silently.
+- `security.sandbox.enabled=false` combined with
+  `security.hard_deny_severities` excluding `"critical"` requires
+  `security.sandbox.acknowledge_no_isolation: true` — the two risk-relaxing
+  knobs must never combine silently.
 
 ## 9. Posture reporting
 
@@ -280,25 +287,40 @@ host-process tools explicitly.
 ## 10. Config reference
 
 ```yaml
-sandbox:
-  enabled: true
-  backend:
-    type: os_sandbox
-    os_sandbox:
-      workspace_root: null       # null = builder binds the effective tool workspace
-      linux_tier: auto           # auto | bwrap | landlock
-      allow_degraded: false      # gate for the Landlock tier
-      default_timeout: 120
-      env_allowlist: [PATH, LANG, LC_ALL, LC_CTYPE, TERM, TMPDIR, HOME]
-      network:                   # omitted → public-only (loopback denied, DNS on)
-        loopback: false            # local machine (127.0.0.0/8 + ::1)
-        loopback_ports: null       # [11434] narrows loopback to listed ports
-        local_network: false       # inexpressible on Seatbelt → loud error
-        public: true               # broad allow; loopback denied per its switch
-        domains: null              # reserved → non-null is a loud error (relay RFC)
-        unix_sockets: []           # UDS path allowlist, default deny
-      # network: false            # one-line offline shortcut (all switches off)
-      # network: true             # one-line public-only shortcut (the defaults)
+security:
+  sandbox:                          # RFC-CORE-013: relocated from the top-level key
+    enabled: true
+    network:                        # omitted → tier structural default
+      classes:
+        loopback: deny              # 127.0.0.0/8 + ::1 (of the execution environment)
+        lan: deny                   # private/link-local/CGNAT (renamed from local_network)
+        public: allow
+        metadata: deny              # 169.254.169.254, fd00:ec2::254
+        multicast: unmanaged
+      loopback_ports: null          # [11434] — requires loopback: allow
+      domains: null                 # only the relay can enforce an allowlist
+      unix_sockets: []              # UDS path allowlist, default deny
+      dns: auto                     # auto | resolver | relay | none
+      strict: auto                  # written policy → strict; explicit true/false override
+      enforcement:
+        mode: auto                  # auto | native | relay | external
+        # relay:
+        #   transport: uds
+        #   socket: /var/run/flowjet-egress/relay.sock
+        #   shim: /usr/lib/flowjet/libegressrelay.so
+        #   fail_closed: true
+        # external:
+        #   provider: network_policy
+        #   attestation_ref: "helm:charts/x/templates/egress-networkpolicy.yaml@sha256:…"
+        #   verification: static
+    backend:
+      type: os_sandbox
+      os_sandbox:
+        workspace_root: null       # null = builder binds the effective tool workspace
+        linux_tier: auto           # auto | bwrap | landlock
+        allow_degraded: false      # gate for the Landlock tier
+        default_timeout: 120
+        env_allowlist: [PATH, LANG, LC_ALL, LC_CTYPE, TERM, TMPDIR, HOME]
 ```
 
 ## 11. Output capture and process lifecycle

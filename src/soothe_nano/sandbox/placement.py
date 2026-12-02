@@ -91,7 +91,13 @@ def resolve_placement(
     config: Any = None,
 ) -> str:
     """Resolve the placement for one tool (precedence per module docstring)."""
-    override = getattr(getattr(config, "sandbox", None), "placement_overrides", None) or {}
+    # RFC-CORE-013: the sandbox block lives under ``security.sandbox``.
+    override = (
+        getattr(
+            getattr(getattr(config, "security", None), "sandbox", None), "placement_overrides", None
+        )
+        or {}
+    )
     if tool_name in override:
         return str(override[tool_name])
 
@@ -172,7 +178,11 @@ def wrap_shuttle_tool(
         return tool
 
     max_bytes = int(
-        getattr(getattr(config, "sandbox", None), "max_shuttle_bytes", None)
+        getattr(
+            getattr(getattr(config, "security", None), "sandbox", None),
+            "max_shuttle_bytes",
+            None,
+        )
         or DEFAULT_SHUTTLE_MAX_BYTES
     )
     original_func = tool.func

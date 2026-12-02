@@ -27,6 +27,15 @@ from soothe_deepagents.backends.protocol import (
 )
 from soothe_deepagents.backends.sandbox import BaseSandbox
 
+from soothe_nano.config.models import NetworkPolicyConfig
+from soothe_nano.sandbox.network import (
+    NetworkCapabilities,
+    NetworkPlan,
+    NetworkPosture,
+    negotiate,
+    parse_policy,
+)
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -276,6 +285,36 @@ def _merge_output(stdout: str, stderr: str) -> str:
     return stdout or stderr
 
 
+# Hypervisor capability declaration (RFC-CORE-013 §5.5): the guest NIC is
+# all-or-nothing — every class can be *provided* by turning it on, none can
+# be *selectively denied*. Loopback is guest-local regardless of the NIC.
+_ARCBOX_CAPABILITIES = NetworkCapabilities(
+    mechanism="hypervisor",
+    enforced_by="arcbox",
+    provides=frozenset(("loopback", "lan", "public", "metadata", "multicast")),
+    selectable=frozenset(),
+    name_filtering=False,
+    dns_modes=frozenset({"resolver", "none"}),
+    scope="guest_vm",
+    loopback_reach="guest_only",
+    bypass_surface="hypervisor",
+    verification="probed",
+    fail_closed=True,
+)
+
+
+class _NullProbes:
+    """The hypervisor mechanism declares no relay, so no probe is ever called."""
+
+    def relay_health(self, socket_path: str) -> bool:  # pragma: no cover
+        return False
+
+
+def _negotiate_arcbox(network: NetworkPolicyConfig | None) -> tuple[NetworkPlan, NetworkPosture]:
+    """Negotiate the policy against the hypervisor capabilities (RFC-CORE-013)."""
+    return negotiate(parse_policy(network), _ARCBOX_CAPABILITIES, probes=_NullProbes())
+
+
 class _SandboxManager:
     """Create and own an ArcBox sandbox via the arcbox SDK.
 
@@ -419,6 +458,10 @@ class ArcBoxBackend(BaseSandbox):
         manager: Optional ``_SandboxManager`` for self-managed lifecycle.
             When set, the backend creates the sandbox lazily on first
             ``execute`` and destroys it on :meth:`close`.
+        network_policy: Backend-neutral network policy (RFC-CORE-013). The
+            guest NIC is derived from the negotiated plan: on iff a
+            non-loopback class is allowed; an omitted policy keeps the
+            isolated-guest default.
     """
 
     def __init__(
@@ -434,6 +477,7 @@ class ArcBoxBackend(BaseSandbox):
         connect_timeout: float = 60.0,
         enable_capture_offload: bool | None = None,
         manager: _SandboxManager | None = None,
+        network_policy: NetworkPolicyConfig | None = None,
     ) -> None:
         if not sandbox_id and manager is None:
             msg = "ArcBoxBackend requires a non-empty sandbox_id or a manager"
@@ -442,6 +486,7 @@ class ArcBoxBackend(BaseSandbox):
         self.workspace_root = workspace_root
         self.default_timeout = default_timeout
         self._manager = manager
+        self._network_policy_cfg = network_policy
         self._client = client or _SdkArcBoxClient(
             sandbox_id,
             api_url=api_url,
@@ -459,7 +504,8 @@ class ArcBoxBackend(BaseSandbox):
         image: str,
         vcpus: int = 2,
         mem_mib: int = 2048,
-        network: bool = False,
+        network: bool | None = None,
+        network_policy: NetworkPolicyConfig | None = None,
         workspace_root: str = "/workspace",
         default_timeout: int = 120,
         connect_timeout: float = 60.0,
@@ -481,7 +527,11 @@ class ArcBoxBackend(BaseSandbox):
                 ``docker:<ref>``). Must ship python3 + POSIX coreutils.
             vcpus: Per-sandbox vCPU allocation.
             mem_mib: Per-sandbox memory in MiB.
-            network: Guest egress (NAT through the ArcBox host).
+            network: Guest egress (NAT through the ArcBox host) — the
+                pre-RFC-CORE-013 boolean; derived from the negotiated plan
+                when ``network_policy`` is given instead.
+            network_policy: Backend-neutral network policy (RFC-CORE-013);
+                takes precedence over ``network``.
             workspace_root: Guest path used as the default command cwd.
             default_timeout: Fallback ``execute`` timeout in seconds.
             connect_timeout: Seconds to wait for sandbox creation/connect.
@@ -493,11 +543,18 @@ class ArcBoxBackend(BaseSandbox):
             api_key: Optional daemon credential (env fallback ``ARCBOX_API_KEY``).
             socket_path: Optional daemon Unix socket path.
         """
+        # RFC-CORE-013: with a policy, the guest NIC is derived from the
+        # negotiated plan; the legacy boolean stays for direct callers.
+        if network_policy is not None:
+            plan, _ = _negotiate_arcbox(network_policy)
+            nic_enabled: bool = plan.nic_enabled
+        else:
+            nic_enabled = bool(network)
         manager = _SandboxManager(
             image=image,
             vcpus=vcpus,
             mem_mib=mem_mib,
-            network=network,
+            network=nic_enabled,
             workspace_root=workspace_root,
             connect_timeout=connect_timeout,
             idle_timeout_seconds=idle_timeout_seconds,
@@ -514,6 +571,7 @@ class ArcBoxBackend(BaseSandbox):
             api_key=api_key,
             socket_path=socket_path,
             manager=manager,
+            network_policy=network_policy,
         )
 
     @property
@@ -521,6 +579,23 @@ class ArcBoxBackend(BaseSandbox):
         if self._manager is not None and not self._sandbox_id:
             self._sandbox_id = self._manager.ensure_sandbox()
         return self._sandbox_id
+
+    @property
+    def network_capabilities(self) -> NetworkCapabilities:
+        """Hypervisor capability declaration (RFC-CORE-013 §5.5)."""
+        return _ARCBOX_CAPABILITIES
+
+    @property
+    def network_posture(self) -> dict[str, object]:
+        """Network enforcement ledger (RFC-CORE-013 §5.7) — honest facts.
+
+        The guest NIC is all-or-nothing and loopback is guest-local
+        (``loopback_reach: guest_only``); a written ``deny`` on a class the
+        NIC makes reachable is reported as a gap (fatal under inferred
+        strict).
+        """
+        _, posture = _negotiate_arcbox(self._network_policy_cfg)
+        return posture.to_dict()
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         if self._manager is not None and not self._sandbox_id:

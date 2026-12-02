@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from soothe_nano.config.models import (
     ArcBoxBackendConfig,
+    NetworkPolicyConfig,
     OsLocalSandboxConfig,
     SandboxBackendConfig,
     _register_backend_type,
@@ -36,9 +37,15 @@ _register_backend_type("arcbox")
 _register_backend_type("os_sandbox")
 
 
-# Type of a factory function: takes the backend-specific config and returns
-# a BackendProtocol (specifically a SandboxBackendProtocol).
-BackendFactory = Callable[[Any], "BackendProtocol"]
+# Type of a factory function: takes the backend-specific config and the
+# backend-neutral network policy (RFC-CORE-013), returns a BackendProtocol
+# (specifically a SandboxBackendProtocol).
+BackendFactory = Callable[[Any, "NetworkPolicyConfig | None"], "BackendProtocol"]
+
+# Config attribute on SandboxBackendConfig for each registered backend type
+# (``"arcbox" -> config.arcbox``). Registered alongside the factory so
+# dispatch is data-driven — no per-type branches (RFC-CORE-013 §5.12).
+_CONFIG_ATTRS: dict[str, str] = {}
 
 
 class SandboxBackendFactory:
@@ -52,27 +59,39 @@ class SandboxBackendFactory:
     _factories: dict[str, BackendFactory] = {}
 
     @classmethod
-    def register(cls, backend_type: str, factory: BackendFactory) -> None:
+    def register(cls, backend_type: str, factory: BackendFactory, *, config_attr: str) -> None:
         """Register a factory function for a backend type.
 
         Args:
             backend_type: Type discriminator string (e.g. ``"arcbox"``).
             factory: Callable that takes the backend-specific config model
-                and returns a ``BackendProtocol``.
+                and the network policy, and returns a ``BackendProtocol``.
+            config_attr: Attribute name of the backend sub-config on
+                ``SandboxBackendConfig`` (e.g. ``"arcbox"``).
         """
         cls._factories[backend_type] = factory
+        _CONFIG_ATTRS[backend_type] = config_attr
         _register_backend_type(backend_type)
         logger.debug("Registered sandbox backend factory: %s", backend_type)
 
     @classmethod
-    def create(cls, config: SandboxBackendConfig) -> BackendProtocol:
+    def create(
+        cls,
+        config: SandboxBackendConfig,
+        *,
+        network: NetworkPolicyConfig | None = None,
+    ) -> BackendProtocol:
         """Create a sandbox backend from the discriminated config.
 
-        Dispatches to the registered factory for ``config.type``. Raises
-        ``ValueError`` for unknown types.
+        Dispatches through the registry (type name → config attribute →
+        factory) — no per-type branches (RFC-CORE-013 §5.12). Raises
+        ``ValueError`` for unknown types or a missing sub-config.
 
         Args:
             config: The resolved ``SandboxBackendConfig`` from ``SandboxConfig``.
+            network: The backend-neutral network policy
+                (``security.sandbox.network``, RFC-CORE-013); backends
+                negotiate it against their declared capabilities.
         """
         factory = cls._factories.get(config.type)
         if factory is None:
@@ -83,29 +102,25 @@ class SandboxBackendFactory:
             )
             raise ValueError(msg)
 
-        if config.type == "arcbox":
-            if config.arcbox is None:
-                msg = "sandbox.backend.type='arcbox' requires sandbox.backend.arcbox config"
-                raise ValueError(msg)
-            return factory(config.arcbox)
-        if config.type == "os_sandbox":
-            if config.os_sandbox is None:
-                msg = "sandbox.backend.type='os_sandbox' requires sandbox.backend.os_sandbox config"
-                raise ValueError(msg)
-            return factory(config.os_sandbox)
-
-        # Future backends: add dispatch branches here as new config sub-fields
-        # are introduced. The discriminated-union pattern keeps each backend's
-        # config isolated.
-        msg = f"Sandbox backend type {config.type!r} has no config dispatch"
-        raise ValueError(msg)
+        config_attr = _CONFIG_ATTRS.get(config.type, config.type)
+        sub_config = getattr(config, config_attr, None)
+        if sub_config is None:
+            msg = (
+                f"sandbox.backend.type={config.type!r} requires the "
+                f"sandbox.backend.{config_attr} config block"
+            )
+            raise ValueError(msg)
+        return factory(sub_config, network)
 
 
-def _arcbox_factory(cfg: ArcBoxBackendConfig) -> BackendProtocol:
+def _arcbox_factory(
+    cfg: ArcBoxBackendConfig, network: NetworkPolicyConfig | None
+) -> BackendProtocol:
     """Create an ``ArcBoxBackend`` from ``ArcBoxBackendConfig``.
 
     Lazy import so the arcbox module (and its SDK dependency) is only loaded
-    when the arcbox backend is actually selected.
+    when the arcbox backend is actually selected. The guest NIC is derived
+    from the negotiated plan (RFC-CORE-013 §5.11).
     """
     from soothe_nano.sandbox.arcbox import ArcBoxBackend
 
@@ -113,7 +128,7 @@ def _arcbox_factory(cfg: ArcBoxBackendConfig) -> BackendProtocol:
         image=cfg.image,
         vcpus=cfg.vcpus,
         mem_mib=cfg.mem_mib,
-        network=cfg.network,
+        network_policy=network,
         workspace_root=cfg.workspace_root,
         default_timeout=cfg.default_timeout,
         connect_timeout=cfg.connect_timeout,
@@ -125,23 +140,30 @@ def _arcbox_factory(cfg: ArcBoxBackendConfig) -> BackendProtocol:
     )
 
 
-def _os_sandbox_factory(cfg: OsLocalSandboxConfig) -> BackendProtocol:
+def _os_sandbox_factory(
+    cfg: OsLocalSandboxConfig, network: NetworkPolicyConfig | None
+) -> BackendProtocol:
     """Create an ``OsLocalSandbox`` from ``OsLocalSandboxConfig``.
 
     Lazy import so the backend module is only loaded when os_sandbox is
-    actually selected. Construction runs the tier capability probe and
-    fails loudly when prerequisites are missing (never a host fallback).
+    actually selected. Construction runs the tier capability probe and the
+    network negotiation, and fails loudly when prerequisites are missing or
+    the policy is unenforceable (never a host fallback).
     """
     from soothe_nano.sandbox.os_local import OsLocalSandbox
 
-    return OsLocalSandbox(cfg)
+    return OsLocalSandbox(cfg, network=network)
 
 
 # Register the built-in factories.
-SandboxBackendFactory.register("arcbox", _arcbox_factory)
-SandboxBackendFactory.register("os_sandbox", _os_sandbox_factory)
+SandboxBackendFactory.register("arcbox", _arcbox_factory, config_attr="arcbox")
+SandboxBackendFactory.register("os_sandbox", _os_sandbox_factory, config_attr="os_sandbox")
 
 
-def create_sandbox_backend(config: SandboxBackendConfig) -> BackendProtocol:
+def create_sandbox_backend(
+    config: SandboxBackendConfig,
+    *,
+    network: NetworkPolicyConfig | None = None,
+) -> BackendProtocol:
     """Convenience wrapper for :meth:`SandboxBackendFactory.create`."""
-    return SandboxBackendFactory.create(config)
+    return SandboxBackendFactory.create(config, network=network)

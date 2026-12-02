@@ -133,7 +133,7 @@ class AgentBuilder:
         # SandboxBackendFactory — the consuming integration does not need to
         # call any sandbox SDK directly.
         self._validate_sandbox_risk_posture()
-        if backend is None and self._config.sandbox.enabled:
+        if backend is None and self._config.security.sandbox.enabled:
             resolved_backend = self._create_sandbox_backend()
         else:
             resolved_backend = backend or self._initialize_backend(resolved_policy)
@@ -562,22 +562,25 @@ class AgentBuilder:
         )
 
     def _create_sandbox_backend(self) -> BackendProtocol:
-        """Create a sandbox backend from ``config.sandbox.backend`` settings.
+        """Create a sandbox backend from ``security.sandbox.backend`` settings.
 
-        When ``sandbox.enabled`` is true and no explicit backend was passed,
-        the builder delegates to :class:`SandboxBackendFactory`, which
-        dispatches to the registered factory for ``sandbox.backend.type``.
-        The backend manages its own lifecycle (create/kill) so the consuming
-        integration only sets ``sandbox:`` in its config — no SDK calls.
+        When the sandbox is enabled and no explicit backend was passed, the
+        builder delegates to :class:`SandboxBackendFactory`, which dispatches
+        through the registry for ``security.sandbox.backend.type``. The
+        backend manages its own lifecycle (create/kill) so the consuming
+        integration only sets ``security.sandbox:`` in its config — no SDK
+        calls. The backend-neutral network policy
+        (``security.sandbox.network``, RFC-CORE-013) is negotiated inside
+        the backend against its declared capabilities.
 
         Construction failures propagate: a configured sandbox either engages
         or aborts the build (never a silent host-execution fallback).
         """
         from soothe_nano.sandbox import create_sandbox_backend
 
-        sb = self._config.sandbox
+        sb = self._config.security.sandbox
         assert sb.backend is not None  # validated by SandboxConfig
-        backend = create_sandbox_backend(sb.backend)
+        backend = create_sandbox_backend(sb.backend, network=sb.network)
         self._bind_os_sandbox_workspace(backend)
         return backend
 
@@ -675,7 +678,7 @@ class AgentBuilder:
             wrap_shuttle_tool,
         )
 
-        sandbox_cfg = self._config.sandbox
+        sandbox_cfg = self._config.security.sandbox
         placements: dict[str, str] = {}
         kept: list[Any] = []
         dropped: list[str] = []
@@ -709,7 +712,7 @@ class AgentBuilder:
         msg = (
             "Sandbox mode refuses tools without a declared placement: "
             f"{', '.join(sorted(set(dropped)))}. Declare one via @tool(placement=...), "
-            "ToolMeta.placement, or config.sandbox.placement_overrides; "
+            "ToolMeta.placement, or security.sandbox.placement_overrides; "
             "or set sandbox.on_deny='drop' to remove them instead."
         )
         raise ValueError(msg)
@@ -729,23 +732,24 @@ class AgentBuilder:
 
     @property
     def sandbox_network(self) -> dict[str, object] | None:
-        """Network posture from the last sandbox-mode build (RFC-CORE-012).
+        """Network posture from the last sandbox-mode build (RFC-CORE-013).
 
         ``None`` for host builds; otherwise the backend's
-        ``network_posture`` ledger (``enforced_by``, tier switches, ``dns``,
-        ``unix_sockets``).
+        ``network_posture`` two-column ledger (``intent`` / ``enforced`` /
+        ``uncontrolled`` / ``gaps``, plus mechanism, scope, verification).
         """
         return getattr(self, "_sandbox_network", None)
 
     def _validate_sandbox_risk_posture(self) -> None:
         """No isolation + relaxed hard-deny severities requires explicit ack.
 
-        Combining ``sandbox.enabled=false`` with
+        Combining ``security.sandbox.enabled=false`` with
         ``security.hard_deny_severities`` excluding ``"critical"`` removes
         both the kernel boundary and the hard-deny backstop — it must be a
-        deliberate operator choice (``sandbox.acknowledge_no_isolation``).
+        deliberate operator choice
+        (``security.sandbox.acknowledge_no_isolation``).
         """
-        sandbox_cfg = self._config.sandbox
+        sandbox_cfg = self._config.security.sandbox
         if sandbox_cfg.enabled or sandbox_cfg.acknowledge_no_isolation:
             return
         severities = getattr(self._config.security, "hard_deny_severities", None)
@@ -754,7 +758,7 @@ class AgentBuilder:
         msg = (
             "sandbox is disabled while security.hard_deny_severities does not "
             "include 'critical' — combining no isolation with relaxed hard denies "
-            "requires sandbox.acknowledge_no_isolation=true."
+            "requires security.sandbox.acknowledge_no_isolation=true."
         )
         raise ValueError(msg)
 
@@ -774,6 +778,9 @@ class AgentBuilder:
             "subprocess_only" if backend_posture == "subprocess_only" or host_routed else "full"
         )
         self._sandbox_posture = posture
+        # RFC-CORE-013: both built-in backends expose ``network_posture`` as
+        # a protocol attribute; the guard keeps third-party registered
+        # backends (which may not implement it) constructible.
         self._sandbox_network = getattr(sandbox_backend, "network_posture", None)
         host_tools = sorted(n for n, p in placements.items() if p in ("host", "shuttle"))
         logger.info(

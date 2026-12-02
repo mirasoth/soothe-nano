@@ -398,6 +398,7 @@ class TestSandboxInvariants:
             "connect_timeout",
             "enable_capture_offload",
             "manager",  # self-managed lifecycle (from_config) — no credentials
+            "network_policy",  # RFC-CORE-013 backend-neutral policy — no credentials
         }
 
     def test_file_tools_and_shell_share_guest_workspace(self, tmp_path: Path) -> None:

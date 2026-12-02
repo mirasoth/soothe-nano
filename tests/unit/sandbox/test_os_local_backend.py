@@ -11,8 +11,16 @@ from typing import Any
 
 import pytest
 
-from soothe_nano.config.models import OsLocalSandboxConfig, OsNetworkConfig
+from soothe_nano.config.models import (
+    NetworkEnforcement,
+    NetworkPolicyConfig,
+    OsLocalSandboxConfig,
+    RelayWiring,
+    SandboxBackendConfig,
+    SandboxConfig,
+)
 from soothe_nano.sandbox import os_local
+from soothe_nano.sandbox.network import negotiate, parse_policy
 from soothe_nano.sandbox.os_local import (
     OsLocalSandbox,
     OsSandboxConfigError,
@@ -548,7 +556,7 @@ class TestFactory:
         from soothe_nano.config.models import SandboxBackendConfig
         from soothe_nano.sandbox import create_sandbox_backend
 
-        with pytest.raises(ValueError, match="requires sandbox.backend.os_sandbox"):
+        with pytest.raises(ValueError, match="requires sandbox.backend.os_sandbox config"):
             create_sandbox_backend(SandboxBackendConfig(type="os_sandbox"))
 
     def test_capability_error_propagates_from_factory(
@@ -638,144 +646,155 @@ class TestBoundedReader:
         assert os_local._EXECUTE_CAPTURE_CAP_BYTES > _sd_sandbox._EXECUTE_CAPTURE_MAX_BYTES
 
 
-class TestNetworkConfigValidation:
-    """RFC-CORE-012 §5.9 config-load validation matrix."""
+class _HealthyProbes:
+    """Fake probe bundle for negotiation-driven unit tests (no I/O)."""
 
-    def test_domains_is_reserved(self) -> None:
-        with pytest.raises(ValueError, match="reserved for the egress relay"):
-            OsNetworkConfig(domains=["example.com"])
+    def relay_health(self, socket_path: str) -> bool:
+        return True
+
+
+def _plan(cfg: NetworkPolicyConfig | None, tier: str = "seatbelt") -> tuple[object, object]:
+    return negotiate(
+        parse_policy(cfg), os_local._capabilities_for_tier(tier), probes=_HealthyProbes()
+    )
+
+
+def _session_net(
+    cfg: NetworkPolicyConfig | None, tier: str = "seatbelt"
+) -> os_local._NetworkPolicy:
+    plan, posture = _plan(cfg, tier)
+    return os_local._session_network_policy(plan, posture, cfg)
+
+
+_OFFLINE = NetworkPolicyConfig(
+    classes={"loopback": "deny", "lan": "deny", "public": "deny", "metadata": "deny"}
+)
+
+
+class TestNetworkConfigValidation:
+    """RFC-CORE-013 §5.8 config-load validation matrix (hard cut)."""
+
+    def test_domains_is_capability_checked_at_construction(self) -> None:
+        from soothe_nano.sandbox.network import NetworkCapabilityError
+
+        cfg = NetworkPolicyConfig(classes={"public": "allow"}, domains=["example.com"])
+        with pytest.raises(NetworkCapabilityError, match="name-filtering"):
+            _plan(cfg)
 
     def test_loopback_ports_requires_loopback(self) -> None:
         with pytest.raises(ValueError, match="contradiction"):
-            OsNetworkConfig(loopback=False, loopback_ports=[8080])
+            NetworkPolicyConfig(loopback_ports=[8080])
 
-    def test_false_shortcut_unfolds_to_offline(self) -> None:
-        cfg = OsLocalSandboxConfig(network=False)
-        assert isinstance(cfg.network, OsNetworkConfig)
-        assert not cfg.network.loopback
-        assert not cfg.network.local_network
-        assert not cfg.network.public
+    def test_boolean_shortcut_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must be a policy object"):
+            NetworkPolicyConfig.model_validate(True)
 
-    def test_true_shortcut_unfolds_to_defaults(self) -> None:
-        cfg = OsLocalSandboxConfig(network=True)
-        assert isinstance(cfg.network, OsNetworkConfig)
-        assert cfg.network.public
-        assert not cfg.network.loopback
-        assert not cfg.network.local_network
-
-    def test_omitted_network_is_none(self) -> None:
-        assert OsLocalSandboxConfig().network is None
+    def test_legacy_network_key_rejected_with_migration_hint(self) -> None:
+        with pytest.raises(ValueError, match="security.sandbox.network"):
+            OsLocalSandboxConfig.model_validate({"network": True})
 
     def test_legacy_egress_key_rejected_with_migration_hint(self) -> None:
-        with pytest.raises(ValueError, match="replaced by the network"):
+        with pytest.raises(ValueError, match="security.sandbox.network"):
             OsLocalSandboxConfig.model_validate({"egress": {"enabled": False}})
 
-    def test_network_ignored_when_sandbox_disabled(self) -> None:
-        from soothe_nano.config.models import SandboxBackendConfig, SandboxConfig
+    def test_omitted_network_is_none(self) -> None:
+        assert SandboxConfig().network is None
 
-        cfg = SandboxConfig(
-            enabled=False,
-            backend=SandboxBackendConfig(
-                type="os_sandbox", os_sandbox=OsLocalSandboxConfig(network=True)
-            ),
-        )
-        assert cfg.backend is not None
-        assert cfg.backend.os_sandbox is not None
-        assert cfg.backend.os_sandbox.network is not None
+    def test_network_dead_key_when_sandbox_disabled(self) -> None:
+        with pytest.raises(ValueError, match="engaged sandbox backend"):
+            SandboxConfig(
+                enabled=False,
+                network=NetworkPolicyConfig(classes={"public": "allow"}),
+                backend=SandboxBackendConfig(type="os_sandbox", os_sandbox=OsLocalSandboxConfig()),
+            )
 
     def test_network_alive_key_when_sandbox_enabled(self) -> None:
-        from soothe_nano.config.models import SandboxBackendConfig, SandboxConfig
-
         cfg = SandboxConfig(
             enabled=True,
-            backend=SandboxBackendConfig(
-                type="os_sandbox", os_sandbox=OsLocalSandboxConfig(network=False)
-            ),
+            network=NetworkPolicyConfig(classes={"public": "allow"}),
+            backend=SandboxBackendConfig(type="os_sandbox", os_sandbox=OsLocalSandboxConfig()),
         )
         assert cfg.backend is not None and cfg.backend.os_sandbox is not None
-        assert cfg.backend.os_sandbox.network is not None
+        assert cfg.network is not None
 
 
 class TestNetworkPolicyResolution:
-    """RFC-CORE-012 §5.3 tier × form matrix via the pure resolver."""
+    """RFC-CORE-013 §5.6 tier × policy matrix via the pure negotiation."""
 
     def test_seatbelt_omitted_is_public_only(self) -> None:
-        p = os_local._resolve_network_policy("seatbelt", None)
-        assert (p.loopback, p.local_network, p.public) == (False, False, True)
+        p = _session_net(None)
+        assert (p.loopback, p.public) == (False, True)
         assert p.dns == "resolver"
         assert p.enforced_by == "seatbelt"
 
     def test_bwrap_omitted_is_structural_loopback(self) -> None:
-        p = os_local._resolve_network_policy("bwrap", None)
-        assert (p.loopback, p.local_network, p.public) == (True, False, False)
+        p = _session_net(None, "bwrap")
+        assert (p.loopback, p.public) == (True, False)
         assert p.dns == "none"
         assert p.enforced_by == "netns"
 
     def test_landlock_omitted_reports_uncontrolled_truth(self) -> None:
-        p = os_local._resolve_network_policy("landlock", None)
-        assert (p.loopback, p.local_network, p.public) == (True, True, True)
+        p = _session_net(None, "landlock")
+        assert (p.loopback, p.public) == (True, True)
         assert p.dns == "resolver"
-        assert p.enforced_by == "uncontrolled"
+        assert p.enforced_by == "landlock"
 
-    @pytest.mark.parametrize("network", [True, False])
-    def test_bwrap_rejects_any_explicit_policy(self, network: bool) -> None:
-        cfg = OsLocalSandboxConfig(network=network)
-        with pytest.raises(OsSandboxConfigError, match="Omit"):
-            os_local._resolve_network_policy("bwrap", cfg.network)
+    def test_bwrap_public_allow_without_relay_is_unenforceable(self) -> None:
+        from soothe_nano.sandbox.network import NetworkPolicyUnenforceable
 
-    def test_bwrap_rejects_defaults_written_verbatim(self) -> None:
-        cfg = OsLocalSandboxConfig(network=OsNetworkConfig())
-        with pytest.raises(OsSandboxConfigError, match="bwrap tier cannot enforce"):
-            os_local._resolve_network_policy("bwrap", cfg.network)
+        with pytest.raises(NetworkPolicyUnenforceable, match="no declared mechanism"):
+            _plan(NetworkPolicyConfig(classes={"public": "allow"}), "bwrap")
 
-    @pytest.mark.parametrize("network", [True, False])
-    def test_landlock_rejects_any_explicit_policy(self, network: bool) -> None:
-        cfg = OsLocalSandboxConfig(network=network)
-        with pytest.raises(OsSandboxConfigError, match="landlock tier cannot enforce"):
-            os_local._resolve_network_policy("landlock", cfg.network)
+    def test_bwrap_public_allow_with_relay_is_satisfiable(self) -> None:
+        cfg = NetworkPolicyConfig(
+            classes={"loopback": "deny", "lan": "deny", "public": "allow"},
+            enforcement=NetworkEnforcement(
+                mode="relay",
+                relay=RelayWiring(socket="/tmp/relay.sock", shim="/tmp/librelay.so"),
+            ),
+        )
+        plan, posture = _plan(cfg, "bwrap")
+        assert plan.mechanism == "relay"  # type: ignore[attr-defined]
+        assert posture.enforced["lan"] == "deny"  # type: ignore[attr-defined]
+        assert posture.gaps == ()  # type: ignore[attr-defined]
 
     def test_seatbelt_offline_explicit(self) -> None:
-        p = os_local._resolve_network_policy("seatbelt", OsNetworkConfig(public=False))
-        assert (p.loopback, p.local_network, p.public) == (False, False, False)
+        p = _session_net(_OFFLINE)
+        assert (p.loopback, p.public) == (False, False)
         assert p.dns == "none"
 
-    @pytest.mark.parametrize(
-        "network",
-        [
-            OsNetworkConfig(local_network=True, public=False),
-            OsNetworkConfig(loopback=True, local_network=True, public=False),
-            OsNetworkConfig(local_network=True, public=True),
-        ],
-    )
-    def test_seatbelt_rejects_local_network_switch(self, network: OsNetworkConfig) -> None:
-        # Seatbelt remote filters address hosts only as * or localhost —
-        # the local-network tier is inexpressible (probed on macOS 26).
-        with pytest.raises(OsSandboxConfigError, match="cannot express the local_network"):
-            os_local._resolve_network_policy("seatbelt", network)
+    def test_seatbelt_lan_deny_is_strict_unenforceable(self) -> None:
+        from soothe_nano.sandbox.network import NetworkPolicyUnenforceable
+
+        cfg = NetworkPolicyConfig(classes={"loopback": "deny", "lan": "deny", "public": "allow"})
+        with pytest.raises(NetworkPolicyUnenforceable, match="strict"):
+            _plan(cfg, "seatbelt")
 
     def test_ports_and_sockets_carry_through(self) -> None:
-        p = os_local._resolve_network_policy(
-            "seatbelt",
-            OsNetworkConfig(loopback=True, loopback_ports=[11434], unix_sockets=["/tmp/s.sock"]),
+        cfg = NetworkPolicyConfig(
+            classes={"loopback": "allow", "public": "deny"},
+            loopback_ports=[11434],
+            unix_sockets=["/tmp/s.sock"],
         )
+        p = _session_net(cfg)
         assert p.loopback_ports == (11434,)
         assert p.unix_sockets == ("/tmp/s.sock",)
 
 
 class TestNetworkProfile:
-    """RFC-CORE-012 §5.5 Seatbelt network clause snapshots."""
+    """RFC-CORE-013 §5.12 Seatbelt byte-parity clause snapshots."""
 
-    def _profile(self, network: OsNetworkConfig | None, tmp_path: Path) -> str:
+    def _profile(self, cfg: NetworkPolicyConfig | None, tmp_path: Path) -> str:
         scratch = tmp_path / "scratch"
         scratch.mkdir()
-        session = _SeatbeltSession(tmp_path, scratch, network=self._net(network))
+        session = _SeatbeltSession(tmp_path, scratch, network=self._net(cfg))
         return session._profile
 
     @staticmethod
-    def _net(network: OsNetworkConfig | None) -> object | None:
-        if network is None:
+    def _net(cfg: NetworkPolicyConfig | None) -> object | None:
+        if cfg is None:
             return None
-        return os_local._resolve_network_policy("seatbelt", network)
+        return _session_net(cfg)
 
     def test_default_omitted_is_public_only_deny_override(self, tmp_path: Path) -> None:
         profile = self._profile(None, tmp_path)
@@ -789,47 +808,60 @@ class TestNetworkProfile:
         assert '(remote unix-socket (literal "/var/run/mDNSResponder"))' in profile
 
     def test_offline_has_no_network_clauses(self, tmp_path: Path) -> None:
-        profile = self._profile(OsNetworkConfig(public=False), tmp_path)
+        profile = self._profile(_OFFLINE, tmp_path)
         assert "network-outbound" not in profile
 
     def test_loopback_only_explicit_allow(self, tmp_path: Path) -> None:
-        profile = self._profile(OsNetworkConfig(loopback=True, public=False), tmp_path)
+        cfg = NetworkPolicyConfig(classes={"loopback": "allow", "public": "deny"})
+        profile = self._profile(cfg, tmp_path)
         assert 'network-outbound (remote ip "localhost:*")' in profile
         # no broad public allow, no resolver: loopback tier is IP-literal only
         assert profile.count("(allow network-outbound)") == 0
         assert "mDNSResponder" not in profile
 
-    def test_local_network_switch_never_reaches_the_profile(self) -> None:
-        # rejected at policy resolution (host-granularity limitation)
-        with pytest.raises(OsSandboxConfigError, match="local_network"):
-            self._net(OsNetworkConfig(local_network=True, public=False))
+    def test_lan_allow_never_reaches_the_profile(self) -> None:
+        # lan: allow is an allow deficit on Seatbelt — rejected at
+        # negotiation with remediation naming relay/external, so no profile
+        # is ever built with a subnet clause.
+        from soothe_nano.sandbox.network import NetworkPolicyUnenforceable
+
+        cfg = NetworkPolicyConfig(classes={"lan": "allow"})
+        with pytest.raises(NetworkPolicyUnenforceable, match="no declared mechanism"):
+            self._net(cfg)
 
     def test_all_open_single_allow_no_loopback_deny(self, tmp_path: Path) -> None:
-        profile = self._profile(OsNetworkConfig(loopback=True, public=True), tmp_path)
+        cfg = NetworkPolicyConfig(classes={"loopback": "allow", "public": "allow"})
+        profile = self._profile(cfg, tmp_path)
         assert profile.count("(allow network-outbound)") == 1
         assert '(deny network-outbound (remote ip "localhost:*"))' not in profile
 
     def test_loopback_ports_emit_per_port_clauses(self, tmp_path: Path) -> None:
-        profile = self._profile(
-            OsNetworkConfig(loopback=True, loopback_ports=[11434, 6379], public=False),
-            tmp_path,
+        cfg = NetworkPolicyConfig(
+            classes={"loopback": "allow", "public": "deny"},
+            loopback_ports=[11434, 6379],
         )
+        profile = self._profile(cfg, tmp_path)
         assert '(allow network-outbound (remote ip "localhost:11434"))' in profile
         assert '(allow network-outbound (remote ip "localhost:6379"))' in profile
         # broad loopback replaced by per-port clauses
         assert '(remote ip "localhost:*")' not in profile
 
     def test_loopback_ports_with_public_reallow_under_broad_deny(self, tmp_path: Path) -> None:
-        profile = self._profile(OsNetworkConfig(loopback=True, loopback_ports=[11434]), tmp_path)
+        cfg = NetworkPolicyConfig(
+            classes={"loopback": "allow", "public": "allow"}, loopback_ports=[11434]
+        )
+        profile = self._profile(cfg, tmp_path)
         assert "(allow network-outbound)" in profile
         assert '(deny network-outbound (remote ip "localhost:*"))' in profile
         # most-specific-wins: the port-specific allow beats the broad deny
         assert '(allow network-outbound (remote ip "localhost:11434"))' in profile
 
     def test_unix_sockets_allowlist(self, tmp_path: Path) -> None:
-        profile = self._profile(
-            OsNetworkConfig(public=False, unix_sockets=["/var/run/agent.sock"]), tmp_path
+        cfg = NetworkPolicyConfig(
+            classes={"loopback": "deny", "lan": "deny", "public": "deny", "metadata": "deny"},
+            unix_sockets=["/var/run/agent.sock"],
         )
+        profile = self._profile(cfg, tmp_path)
         assert '(remote unix-socket (literal "/var/run/agent.sock"))' in profile
         assert "mDNSResponder" not in profile
 
@@ -839,14 +871,19 @@ class TestNetworkProfile:
     ) -> None:
         backend = make_backend(monkeypatch, tmp_path)
         np = backend.network_posture
-        # honest ledger: public-only *intent* enforced for loopback, but
-        # private ranges stay reachable (host-granularity limitation)
-        assert np["loopback"] is False
-        assert np["local_network"] is True
-        assert np["public"] is True
+        # RFC-CORE-013 two-column ledger: the omitted-key tier default has
+        # no operator intent; enforced states facts (private ranges are
+        # reachable under public), and the limitation is named in words.
+        assert np["source"] == "tier_default"
+        assert np["intent"]["lan"] == "unmanaged"
+        assert np["enforced"]["loopback"] == "deny"
+        assert np["enforced"]["lan"] == "allow"
+        assert np["enforced"]["public"] == "allow"
+        assert "lan" in np["uncontrolled"]
+        assert np["gaps"] == ()
         assert np["enforced_by"] == "seatbelt"
         assert np["dns"] == "resolver"
-        assert isinstance(np["limitations"], tuple) and np["limitations"]
+        assert any("private ranges" in str(lim) for lim in np["limitations"])  # type: ignore[union-attr]
         argv = backend._ensure_session().build_argv("true")
         assert "(allow network-outbound)" in argv[2]
         assert '(deny network-outbound (remote ip "localhost:*"))' in argv[2]

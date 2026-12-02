@@ -37,7 +37,15 @@ from soothe_deepagents.backends.protocol import (
 )
 from soothe_deepagents.backends.sandbox import BaseSandbox
 
-from soothe_nano.config.models import OsLocalSandboxConfig, OsNetworkConfig
+from soothe_nano.config.models import NetworkPolicyConfig, OsLocalSandboxConfig
+from soothe_nano.sandbox.network import (
+    NetworkCapabilities,
+    NetworkPlan,
+    NetworkPolicyError,
+    NetworkPosture,
+    negotiate,
+    parse_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -195,104 +203,121 @@ _MACOS_RESOLVER_UDS = "/var/run/mDNSResponder"
 
 
 class _NetworkPolicy(NamedTuple):
-    """Resolved network policy (RFC-CORE-012 §5.3 tier/form matrix)."""
+    """Session-level network input derived from the negotiated plan (RFC-CORE-013).
+
+    The Seatbelt clause generator and the posture surface consume this tuple;
+    it carries reachability facts projected from the plan — never operator
+    intent directly.
+    """
 
     loopback: bool
     local_network: bool
     public: bool
     loopback_ports: tuple[int, ...] | None
     unix_sockets: tuple[str, ...]
-    dns: str  # "none" | "resolver"
-    enforced_by: str  # "seatbelt" | "netns" | "uncontrolled"
+    dns: str  # "none" | "resolver" | "relay"
+    enforced_by: str  # "seatbelt" | "netns" | "relay" | "external" | "uncontrolled"
 
 
-def _resolve_network_policy(tier: OsSandboxTier, network: OsNetworkConfig | None) -> _NetworkPolicy:
-    """Resolve the config form against the tier — enforce, or refuse loudly.
-
-    Omitted key (``None``) means the tier default, honestly reported:
-    Seatbelt applies the RFC defaults (public-only), bwrap keeps the
-    structural loopback-only netns, Landlock keeps no boundary. An
-    explicitly-written policy on bwrap/Landlock is a loud error — those
-    tiers cannot enforce it and pretending otherwise would be the silent
-    fallback RFC-CORE-011 §3.2 exists to prevent.
-    """
-    if network is None:
-        if tier == "seatbelt":
-            return _NetworkPolicy(
-                loopback=False,
-                local_network=False,
-                public=True,
-                loopback_ports=None,
-                unix_sockets=(),
-                dns="resolver",
-                enforced_by="seatbelt",
-            )
-        if tier == "bwrap":
-            return _NetworkPolicy(
-                loopback=True,
-                local_network=False,
-                public=False,
-                loopback_ports=None,
-                unix_sockets=(),
-                dns="none",
-                enforced_by="netns",
-            )
-        # Landlock: no network boundary — the process keeps the full host
-        # network, so the posture reports the *actual* state, not the intent.
-        return _NetworkPolicy(
-            loopback=True,
-            local_network=True,
-            public=True,
-            loopback_ports=None,
-            unix_sockets=(),
-            dns="resolver",
-            enforced_by="uncontrolled",
+def _capabilities_for_tier(tier: OsSandboxTier) -> NetworkCapabilities:
+    """Declare what each OS tier's own mechanism can enforce (RFC-CORE-013 §5.5)."""
+    if tier == "seatbelt":
+        return NetworkCapabilities(
+            mechanism="native",
+            enforced_by="seatbelt",
+            provides=frozenset({"loopback", "public"}),
+            selectable=frozenset({"loopback"}),
+            name_filtering=False,
+            dns_modes=frozenset({"resolver", "none"}),
+            scope="host_process",
+            loopback_reach="host",
+            bypass_surface="kernel",
+            verification="probed",
+            fail_closed=True,
         )
     if tier == "bwrap":
-        msg = (
-            "os_sandbox bwrap tier cannot enforce an explicit network policy — the "
-            "unprivileged netns provides loopback only (no egress path without "
-            "CAP_NET_ADMIN; seccomp cannot filter connect targets). Omit "
-            "sandbox.backend.os_sandbox.network to accept the structural "
-            "loopback-only default, or use the Seatbelt tier (or the egress "
-            "relay follow-up RFC) for outbound tiers."
+        return NetworkCapabilities(
+            mechanism="netns",
+            enforced_by="netns",
+            provides=frozenset({"loopback"}),
+            selectable=frozenset(),
+            name_filtering=False,
+            dns_modes=frozenset({"none"}),
+            scope="netns",
+            loopback_reach="netns_local",
+            bypass_surface="kernel",
+            verification="probed",
+            fail_closed=True,
         )
-        raise OsSandboxConfigError(msg)
-    if tier == "landlock":
-        msg = (
-            "os_sandbox landlock tier cannot enforce any network policy "
-            "(file-access denial only — the process keeps the full host network). "
-            "Omit sandbox.backend.os_sandbox.network, or use a full tier."
-        )
-        raise OsSandboxConfigError(msg)
-    if network.local_network:
-        # Seatbelt remote filters are host-granular: hosts are only `*` or
-        # `localhost`, so private/link-local ranges cannot be selected. A
-        # written local_network switch therefore either promises a tier the
-        # backend cannot deliver (public off) or restates what public already
-        # implies — refusing it loudly beats a silent no-op.
-        msg = (
-            "os_sandbox seatbelt tier cannot express the local_network switch: "
-            "Seatbelt (remote ...) network filters address hosts only as '*' or "
-            "'localhost' — private/link-local ranges and per-IP cloud metadata "
-            "endpoints cannot be selected. With 'public' enabled the local network "
-            "is reachable (documented limitation, reported by the network posture); "
-            "without it, nothing beyond loopback is. Leave local_network false (or "
-            "omit it), or wait for the egress relay follow-up for range-selective "
-            "tiers."
-        )
-        raise OsSandboxConfigError(msg)
-    dns = "resolver" if network.public else "none"
+    return NetworkCapabilities(
+        mechanism="uncontrolled",
+        enforced_by="landlock",
+        provides=frozenset(("loopback", "lan", "public", "metadata", "multicast")),
+        selectable=frozenset(),
+        name_filtering=False,
+        dns_modes=frozenset({"resolver", "none"}),
+        scope="host_process",
+        loopback_reach="host",
+        bypass_surface="none",
+        verification="probed",
+        fail_closed=False,
+    )
+
+
+def _relay_socket_health(socket_path: str) -> bool:
+    """Creation-time relay healthcheck: connect and send a ``health`` frame.
+
+    The relay protocol (flowjet egress-relay mechanism note): length-prefixed
+    JSON frames; ``health`` must answer. Any failure is unhealthy — there is
+    never a direct-egress fallback.
+    """
+    import socket as _socket
+
+    sock: _socket.socket | None = None
+    try:
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(socket_path)
+        payload = b'{"op":"health"}'
+        sock.sendall(len(payload).to_bytes(4, "big") + payload)
+        header = sock.recv(4)
+        if len(header) < 4:
+            return False
+        body = sock.recv(int.from_bytes(header, "big"))
+        return b"ok" in body.lower()
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+class _RealProbes:
+    """Probe bundle wiring the pure negotiation module to real healthchecks."""
+
+    def relay_health(self, socket_path: str) -> bool:
+        return _relay_socket_health(socket_path)
+
+
+def _session_network_policy(
+    plan: NetworkPlan, posture: NetworkPosture, policy: NetworkPolicyConfig | None
+) -> _NetworkPolicy:
+    """Project the negotiated plan onto the session-level clause input.
+
+    Reachability facts only — the Seatbelt profile generator stays
+    byte-identical for the default posture this way (RFC-CORE-013 §5.12).
+    """
     return _NetworkPolicy(
-        loopback=network.loopback,
-        local_network=network.local_network,
-        public=network.public,
-        loopback_ports=(
-            tuple(network.loopback_ports) if network.loopback_ports is not None else None
-        ),
-        unix_sockets=tuple(network.unix_sockets),
-        dns=dns,
-        enforced_by="seatbelt",
+        loopback=posture.enforced["loopback"] == "allow",
+        local_network=posture.enforced["lan"] == "allow",
+        public=posture.enforced["public"] == "allow",
+        loopback_ports=tuple(policy.loopback_ports)
+        if policy is not None and policy.loopback_ports is not None
+        else None,
+        unix_sockets=tuple(policy.unix_sockets) if policy is not None else (),
+        dns=plan.dns,
+        enforced_by=plan.enforced_by,
     )
 
 
@@ -620,7 +645,14 @@ class _SeatbeltSession:
     ) -> None:
         self._workspace = workspace
         self._scratch = scratch
-        self._network = network or _resolve_network_policy("seatbelt", None)
+        if network is None:
+            # Tier default (RFC-CORE-013 §5.6): negotiate the omitted-key
+            # policy against the Seatbelt capabilities — no I/O, no relay.
+            plan, posture = negotiate(
+                None, _capabilities_for_tier("seatbelt"), probes=_RealProbes()
+            )
+            network = _session_network_policy(plan, posture, None)
+        self._network = network
         self._profile = self._build_profile()
 
     def _network_clauses(self) -> list[str]:
@@ -708,12 +740,28 @@ class _SeatbeltSession:
 
 
 class _BwrapSession:
-    """Linux full tier: bwrap namespace + embedded seccomp launcher."""
+    """Linux full tier: bwrap namespace + embedded seccomp launcher.
 
-    def __init__(self, workspace: Path, scratch: Path, *, spawn_prefix: Sequence[str] = ()) -> None:
+    With relay wiring (RFC-CORE-013 §5.11), the shim library and the relay
+    socket directory are bind-mounted into the namespace and
+    ``--unshare-net`` is retained — the netns has no route out, so tools
+    that bypass the libc shim fail closed.
+    """
+
+    def __init__(
+        self,
+        workspace: Path,
+        scratch: Path,
+        *,
+        spawn_prefix: Sequence[str] = (),
+        relay_socket: str | None = None,
+        relay_shim: str | None = None,
+    ) -> None:
         self._workspace = workspace
         self._scratch = scratch
         self._spawn_prefix = list(spawn_prefix)
+        self._relay_socket = relay_socket
+        self._relay_shim = relay_shim
         self._arch = _native_arch() or "x86_64"
         self._bpf = _build_seccomp_bpf(_AUDIT_ARCH[self._arch], _SECCOMP_DENY_SYSCALLS[self._arch])
 
@@ -754,6 +802,13 @@ class _BwrapSession:
         ]
         for bind_dir in extra_binds:
             argv += ["--ro-bind-try", bind_dir, bind_dir]
+        if self._relay_shim is not None and self._relay_socket is not None:
+            # Relay wiring (RFC-CORE-013 §5.11): the shim is read-only; the
+            # socket's parent directory must be writable for the UDS.
+            shim_path = Path(self._relay_shim)
+            socket_dir = str(Path(self._relay_socket).parent)
+            argv += ["--ro-bind", str(shim_path.parent), str(shim_path.parent)]
+            argv += ["--bind", socket_dir, socket_dir]
         argv += [
             "--die-with-parent",
             "--unshare-net",
@@ -918,6 +973,7 @@ class OsLocalSandbox(BaseSandbox):
         self,
         config: OsLocalSandboxConfig,
         *,
+        network: NetworkPolicyConfig | None = None,
         popen: Callable[..., subprocess.Popen[bytes]] | None = None,
     ) -> None:
         self._config = config
@@ -931,30 +987,30 @@ class OsLocalSandbox(BaseSandbox):
         if config.workspace_root:
             self.bind_workspace(config.workspace_root)
         self._tier = self._select_tier(config)
-        # RFC-CORE-012: resolve the network policy against the tier —
-        # enforce or refuse loudly (bwrap/Landlock reject explicit configs).
-        network = config.network
-        if isinstance(network, bool):
-            # Programmatic construction bypasses model validation; unfold
-            # the shortcuts exactly like the config validator does.
-            network = (
-                OsNetworkConfig()
-                if network
-                else OsNetworkConfig(loopback=False, local_network=False, public=False)
+        # RFC-CORE-013: negotiate the backend-neutral policy against the
+        # tier's declared capabilities — enforce, or refuse loudly. Network
+        # errors re-raise as OsSandboxConfigError so existing callers keep
+        # matching; the structured payload rides on the original error.
+        self._network_policy_cfg = network
+        policy = parse_policy(network)
+        try:
+            self._network_plan, self._network_posture = negotiate(
+                policy, _capabilities_for_tier(self._tier), probes=_RealProbes()
             )
-        self._network = _resolve_network_policy(self._tier, network)
+        except NetworkPolicyError as exc:
+            raise OsSandboxConfigError(str(exc)) from exc
+        self._network = _session_network_policy(self._network_plan, self._network_posture, network)
         self._popen = popen or subprocess.Popen
         self._session: _SeatbeltSession | _BwrapSession | _LandlockSession | None = None
         self._pgids: set[int] = set()
         logger.info(
-            "[Init] os_sandbox backend: id=%s tier=%s network.enforced_by=%s "
-            "network.public=%s network.loopback=%s network.local=%s",
+            "[Init] os_sandbox backend: id=%s tier=%s network.mechanism=%s "
+            "network.strict=%s network.gaps=%s",
             self._id,
             self._tier,
-            self._network.enforced_by,
-            self._network.public,
-            self._network.loopback,
-            self._network.local_network,
+            self._network_plan.mechanism,
+            self._network_posture.strict,
+            ",".join(self._network_posture.gaps) or "(none)",
         )
 
     # -- identity / introspection ------------------------------------------------
@@ -973,42 +1029,21 @@ class OsLocalSandbox(BaseSandbox):
         return _posture_for_tier(self._tier)
 
     @property
-    def network_posture(self) -> dict[str, object]:
-        """Network enforcement state (RFC-CORE-012 §5.8) — the honest ledger.
+    def network_capabilities(self) -> NetworkCapabilities:
+        """What this tier's own mechanism can enforce (RFC-CORE-013 §5.5)."""
+        return _capabilities_for_tier(self._tier)
 
-        ``enforced_by`` names the mechanism: ``"seatbelt"`` (profile
-        clauses), ``"netns"`` (bwrap structural loopback), or
-        ``"uncontrolled"`` (Landlock — the object then reports the *actual*
-        state, not the config: everything reachable). On Seatbelt the
-        reported switches are the *actual enforced* state, not the config
-        intent: host-granular filters cannot address private/link-local
-        ranges, so ``public`` leaves the local network (and cloud metadata
-        endpoints) reachable — surfaced in ``limitations`` rather than
-        silently assumed safe.
+    @property
+    def network_posture(self) -> dict[str, object]:
+        """Network enforcement state (RFC-CORE-013 §5.7) — the honest ledger.
+
+        Two columns: ``intent`` (what the operator wrote) and ``enforced``
+        (reachability facts, ``allow`` / ``deny`` — never ``unmanaged``),
+        plus ``uncontrolled`` (classes the mechanism has no handle on) and
+        ``gaps`` (``written deny ∧ enforced allow``). The posture carries no
+        ``schema`` field; its shape is versioned by the package release.
         """
-        p = self._network
-        limitations: list[str] = []
-        local_network = p.local_network
-        if p.public and not p.local_network:
-            local_network = True
-            limitations.append(
-                "private ranges and metadata endpoints remain reachable "
-                "(seatbelt remote filters address hosts only as * or localhost)"
-            )
-        # Effective UDS allow set: operator paths + the auto-added resolver
-        # socket when DNS follows the tier (public on Seatbelt; the full
-        # host network on Landlock).
-        resolver_count = 1 if p.public else 0
-        return {
-            "loopback": p.loopback,
-            "local_network": local_network,
-            "public": p.public,
-            "loopback_ports": p.loopback_ports,
-            "unix_sockets": len(p.unix_sockets) + resolver_count,
-            "dns": p.dns,
-            "enforced_by": p.enforced_by,
-            "limitations": tuple(limitations),
-        }
+        return self._network_posture.to_dict()
 
     # -- workspace binding -------------------------------------------------------
 
@@ -1094,7 +1129,17 @@ class OsLocalSandbox(BaseSandbox):
             if self._tier == "seatbelt":
                 self._session = _SeatbeltSession(ws, scratch, network=self._network)
             elif self._tier == "bwrap":
-                self._session = _BwrapSession(ws, scratch, spawn_prefix=_bwrap_spawn_prefix())
+                relay = (
+                    {
+                        "socket": self._network_plan.relay_socket,
+                        "shim": self._network_plan.relay_shim,
+                    }
+                    if self._network_plan.mechanism == "relay"
+                    else {}
+                )
+                self._session = _BwrapSession(
+                    ws, scratch, spawn_prefix=_bwrap_spawn_prefix(), **relay
+                )
             else:
                 self._session = _LandlockSession(ws, scratch)
         return self._session
@@ -1102,7 +1147,12 @@ class OsLocalSandbox(BaseSandbox):
     # -- env construction (L2 seam) ------------------------------------------------
 
     def _build_child_env(self) -> dict[str, str]:
-        """Allowlist-only child env; secrets outside the allowlist never cross."""
+        """Allowlist-only child env; secrets outside the allowlist never cross.
+
+        Relay wiring (RFC-CORE-013 §5.11) is added *after* the allowlist
+        filter: the relay env keys and ``LD_PRELOAD`` are mechanism wiring,
+        never operator policy, and are not allowlist entries.
+        """
         env: dict[str, str] = {}
         for key in self._env_allowlist:
             value = os.environ.get(key)
@@ -1110,6 +1160,11 @@ class OsLocalSandbox(BaseSandbox):
                 env[key] = value
         env["HOME"] = str(self._require_workspace())
         env["TMPDIR"] = self._scratch
+        if self._network_plan.mechanism == "relay" and self._network_plan.relay_socket:
+            env["FLOWJET_EGRESS_RELAY_SOCKET"] = self._network_plan.relay_socket
+            env["FLOWJET_EGRESS_RELAY_MODE"] = "enforce"
+            if self._network_plan.relay_shim:
+                env["LD_PRELOAD"] = self._network_plan.relay_shim
         return env
 
     # -- BaseSandbox members -----------------------------------------------------

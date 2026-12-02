@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Network policy is unified and backend-neutral (RFC-CORE-013)**: one `security.sandbox.network` intent object (classes `loopback` / `lan` / `public` / `metadata` / `multicast`, rules `allow` / `deny` / `unmanaged`, `strict`, `dns`, `domains`, `unix_sockets`, `loopback_ports`, and an `enforcement` wiring block) replaces the per-backend boolean switches. Backends declare `NetworkCapabilities` as data; the new pure `sandbox/network.py` module owns `negotiate()` (feasibility-before-ranking, injected probes) and the two-column `NetworkPosture` ledger (`intent` / `enforced` reachability facts / `uncontrolled` / `gaps` / mechanism / scope / verification / residual risk). The `local_network` class is renamed `lan`; `metadata` and `multicast` are first-class; `domains` is a construction-time capability check instead of a reserved field. A written `allow` with no feasible mechanism and any gap under inferred strict are `NetworkPolicyUnenforceable` with remediation naming relay / external. Seatbelt default profile clauses are byte-identical.
+- **The whole `SandboxConfig` block is relocated** from the top-level `sandbox:` key to `security.sandbox`; `agent/builder.py`, `sandbox/placement.py` and the factory read the new path. `SandboxBackendFactory.create()` is registry-driven (no per-type dispatch branches), and the backend-neutral policy is passed to both backends — ArcBox derives its guest NIC from the negotiated plan; bwrap gains relay UDS/shim binds, relay env wiring and a creation-time healthcheck (fail-closed).
+
+### Removed
+
+- `OsNetworkConfig`, `OsLocalSandboxConfig.network`, `ArcBoxBackendConfig.network`, `_unfold_network_shortcut`, and the top-level `SootheConfig.sandbox` field. **Hard cut, no compatibility window**: legacy `network` / `egress` keys under any backend sub-config, the top-level `sandbox:` block, and boolean `security.sandbox.network` values are load-time migration errors naming the new location. `network_posture` changes shape (no `schema` field and no legacy boolean view).
+
 ## [2.1.8] - 2026-12-01
 
 ### Fixed

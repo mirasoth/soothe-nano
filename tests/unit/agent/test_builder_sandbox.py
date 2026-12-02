@@ -285,7 +285,7 @@ class TestSandboxToolPlacementGate:
 
     def test_override_declares_tool(self) -> None:
         cfg = SootheConfig()
-        cfg.sandbox.placement_overrides = {"my_custom_tool": "host"}
+        cfg.security.sandbox.placement_overrides = {"my_custom_tool": "host"}
         sandbox = make_sandbox()
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
@@ -296,7 +296,7 @@ class TestSandboxToolPlacementGate:
 
     def test_on_deny_drop_removes_tool(self, caplog) -> None:
         cfg = SootheConfig()
-        cfg.sandbox.on_deny = "drop"
+        cfg.security.sandbox.on_deny = "drop"
         sandbox = make_sandbox()
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
@@ -337,7 +337,7 @@ class TestSandboxToolPlacementGate:
         from soothe_nano.agent.builder import AgentBuilder
 
         cfg = SootheConfig()
-        cfg.sandbox.placement_overrides = {"my_custom_tool": "host"}
+        cfg.security.sandbox.placement_overrides = {"my_custom_tool": "host"}
         sandbox = make_sandbox()
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
@@ -440,8 +440,8 @@ def _enabled_sandbox_cfg() -> SootheConfig:
     from soothe_nano.config.models import ArcBoxBackendConfig, SandboxBackendConfig
 
     cfg = SootheConfig()
-    cfg.sandbox.enabled = True
-    cfg.sandbox.backend = SandboxBackendConfig(
+    cfg.security.sandbox.enabled = True
+    cfg.security.sandbox.backend = SandboxBackendConfig(
         type="arcbox", arcbox=ArcBoxBackendConfig(image="debian:12")
     )
     return cfg
@@ -553,7 +553,7 @@ class TestSandboxPosture:
 
         fake = _RecordingOsSandbox("full")
         cfg = _enabled_sandbox_cfg()
-        cfg.sandbox.placement_overrides = {"analyze_image": "host"}
+        cfg.security.sandbox.placement_overrides = {"analyze_image": "host"}
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
         builder = AgentBuilder(cfg)
@@ -593,7 +593,7 @@ class TestNoIsolationAcknowledgement:
     def test_ack_allows_the_relaxed_combination(self) -> None:
         cfg = SootheConfig()
         cfg.security.hard_deny_severities = set()
-        cfg.sandbox.acknowledge_no_isolation = True
+        cfg.security.sandbox.acknowledge_no_isolation = True
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
         TestAgentBuilderSandboxMode()._build_with_patches(
