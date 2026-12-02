@@ -9,7 +9,13 @@ from pydantic import BaseModel, Field
 class SearchSkillsInput(BaseModel):
     """Input schema for search_skills."""
 
-    query: str = Field(description="Substring to match deferred skill names, descriptions, or tags")
+    query: str = Field(
+        default="",
+        description=(
+            "Substring to match deferred skill names, descriptions, or tags. "
+            "Pass an empty string to list all available deferred skills."
+        ),
+    )
     limit: int = Field(default=5, ge=1, le=50, description="Maximum matches to return")
 
 
@@ -37,7 +43,8 @@ def create_search_skills_tool() -> StructuredTool:
         description=(
             "Search deferred skills by name, description, or tags. "
             "Returns matching skills and discovers them for subsequent hops. "
-            "Call invoke_skill(name) to load full instructions."
+            "Call invoke_skill(name) to load full instructions. "
+            "Call with an empty query to list all available deferred skills."
         ),
         args_schema=SearchSkillsInput,
     )

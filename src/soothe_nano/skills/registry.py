@@ -140,10 +140,17 @@ class ProgressiveSkillRegistry:
         discovered: set[str],
         limit: int = 10,
     ) -> list[SkillIndexEntry]:
-        """Substring search over skills not yet discovered."""
+        """Substring search over skills not yet discovered; empty query enumerates all."""
         q = query.strip().lower()
         if not q:
-            return []
+            seen: set[str] = set()
+            out: list[SkillIndexEntry] = []
+            for entry in deferred:
+                if entry.name in discovered or entry.name in seen:
+                    continue
+                seen.add(entry.name)
+                out.append(entry)
+            return sorted(out, key=lambda e: e.name.lower())[:limit]
         scored: list[tuple[int, SkillIndexEntry]] = []
         seen: set[str] = set()
         for entry in deferred:

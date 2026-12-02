@@ -120,6 +120,19 @@ class TestSearchDeferred:
         matches = reg.search_deferred("db", deferred, discovered={"db-migrate"}, limit=5)
         assert matches == []
 
+    def test_empty_query_lists_all_undiscovered(self) -> None:
+        """Empty query enumerates undiscovered deferred skills (discovery contract)."""
+        reg = ProgressiveSkillRegistry()
+        deferred = [_entry("db-migrate"), _entry("weather")]
+        matches = reg.search_deferred("", deferred, discovered=set(), limit=10)
+        assert {m.name for m in matches} == {"db-migrate", "weather"}
+
+    def test_empty_query_skips_discovered_and_respects_limit(self) -> None:
+        reg = ProgressiveSkillRegistry()
+        deferred = [_entry("a"), _entry("b"), _entry("c")]
+        matches = reg.search_deferred("", deferred, discovered={"a"}, limit=1)
+        assert [m.name for m in matches] == ["b"]
+
     def test_matches_tag_token_in_query(self) -> None:
         reg = ProgressiveSkillRegistry()
         weather = SkillIndexEntry(

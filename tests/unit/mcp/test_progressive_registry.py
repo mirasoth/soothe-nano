@@ -50,6 +50,25 @@ def test_search_deferred_substring_match() -> None:
     assert matches[0].name == "mcp__gh__create_issue"
 
 
+def test_search_deferred_empty_query_lists_all() -> None:
+    """Empty query enumerates all deferred MCP tools (the discovery contract)."""
+    reg = ProgressiveMCPRegistry()
+    deferred = [
+        _descriptor("mcp__gh__create_issue"),
+        _descriptor("mcp__fs__read_file"),
+    ]
+    matches = reg.search_deferred("", deferred, limit=10)
+    assert {d.name for d in matches} == {"mcp__gh__create_issue", "mcp__fs__read_file"}
+
+
+def test_search_deferred_empty_query_respects_limit() -> None:
+    """Empty-query enumeration is capped at the limit."""
+    reg = ProgressiveMCPRegistry()
+    deferred = [_descriptor(f"mcp__s__tool_{i}") for i in range(5)]
+    matches = reg.search_deferred("", deferred, limit=2)
+    assert len(matches) == 2
+
+
 def test_bound_tools_filters_deferred_until_promoted() -> None:
     reg = ProgressiveMCPRegistry(always_loaded_names=frozenset({"mcp__core__always"}))
     core_tool = StructuredTool.from_function(

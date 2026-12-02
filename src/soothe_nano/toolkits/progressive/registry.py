@@ -34,18 +34,11 @@ DEFAULT_CORE_TOOL_NAMES: frozenset[str] = frozenset(
         "search_mcp_tools",
         "mcp_resources_list",
         "mcp_resources_read",
-    }
-)
-
-# Tools moved to deferred (promoted on search_tools or direct invoke):
-DEFERRED_FROM_CORE: frozenset[str] = frozenset(
-    {
-        "file_info",
-        "apply_diff",
-        "delete",
-        "tail_background_log",
-        "kill_process",
-        "current_datetime",
+        # Host-injected runtime coordination affordances — must stay visible
+        # every hop (not deferred). Cataloged in tools/metadata.py; no-ops
+        # when the host does not inject them (bound_tools filters the list).
+        "ask_user",
+        "request_plan_mode",
     }
 )
 
@@ -176,9 +169,10 @@ class ProgressiveToolRegistry:
         *,
         limit: int = 10,
     ) -> list[ToolDescriptor]:
+        """Match deferred tools by substring; empty query enumerates all (capped)."""
         q = query.strip().lower()
         if not q:
-            return []
+            return list(sorted(deferred, key=lambda d: d.name.lower())[:limit])
         scored: list[tuple[int, ToolDescriptor]] = []
         for d in deferred:
             hay = f"{d.name} {d.description}".lower()

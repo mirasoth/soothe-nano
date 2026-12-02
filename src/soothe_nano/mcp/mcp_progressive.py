@@ -123,9 +123,10 @@ class ProgressiveMCPRegistry:
         *,
         limit: int = 10,
     ) -> list[MCPToolDescriptor]:
+        """Match deferred MCP tools by substring; empty query enumerates all (capped)."""
         q = query.strip().lower()
         if not q:
-            return []
+            return list(sorted(deferred, key=lambda d: d.name.lower())[:limit])
         scored: list[tuple[int, MCPToolDescriptor]] = []
         for descriptor in deferred:
             hay = (
@@ -142,7 +143,11 @@ class SearchMcpToolsInput(BaseModel):
     """Input schema for search_mcp_tools."""
 
     query: str = Field(
-        description="Substring to match deferred MCP tool names, servers, or descriptions"
+        default="",
+        description=(
+            "Substring to match deferred MCP tool names, servers, or descriptions. "
+            "Pass an empty string to list all available deferred tools."
+        ),
     )
     limit: int = Field(default=10, ge=1, le=50, description="Maximum matches to return")
 
@@ -162,7 +167,8 @@ def create_search_mcp_tools_tool() -> StructuredTool:
         description=(
             "Search deferred MCP tools by server name, tool name, or description. "
             "Returns matches and promotes them for subsequent model hops. "
-            "Use exact mangled names (mcp__server__tool) when calling."
+            "Use exact mangled names (mcp__server__tool) when calling. "
+            "Call with an empty query to list all available deferred tools."
         ),
         args_schema=SearchMcpToolsInput,
     )

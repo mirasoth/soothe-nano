@@ -10,7 +10,11 @@ class SearchToolsInput(BaseModel):
     """Input schema for search_tools."""
 
     query: str = Field(
-        description="Substring to match against deferred tool names and descriptions"
+        default="",
+        description=(
+            "Substring to match against deferred tool names and descriptions. "
+            "Pass an empty string to list all available deferred tools."
+        ),
     )
     limit: int = Field(default=10, ge=1, le=50, description="Maximum matches to return")
 
@@ -28,7 +32,8 @@ def create_search_tools_tool() -> StructuredTool:
         name="search_tools",
         description=(
             "Search deferred tools by name or description. "
-            "Returns matching tools and promotes them for subsequent model hops."
+            "Returns matching tools and promotes them for subsequent model hops. "
+            "Call with an empty query to list all available deferred tools."
         ),
         args_schema=SearchToolsInput,
     )
