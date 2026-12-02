@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.10] - 2026-12-03
+
+### Fixed
+
+- Progressive discovery tools no longer return nothing on an empty query: `search_tools`, `search_skills`, and `search_mcp_tools` now enumerate all deferred items (sorted by name, capped by `limit`) when the query is empty or omitted, and their input schemas document the contract (`query` defaults to `""`). Previously an empty query returned `[]`, leaving the model no way to discover what was available without guessing a substring.
+- Host-injected runtime coordination tools (`ask_user`, `request_plan_mode`) are pinned into the core tool set so they survive per-hop progressive binding. Previously they were not part of `DEFAULT_CORE_TOOL_NAMES` and could be filtered out of `bound_tools` between model hops, silently removing the user-confirmation and plan-mode gates mid-loop. The now-unneeded `DEFERRED_FROM_CORE` set is removed.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.9...v2.1.10
+
 ## [2.1.9] - 2026-12-02
 
 ### Changed
