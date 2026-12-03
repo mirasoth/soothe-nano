@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.11] - 2026-12-03
+
 ### Fixed
 
-- Shuttle placement now wraps custom `BaseTool` subclasses (e.g. `analyze_image`, `extract_text_from_image`) instead of passing them through host-side. Previously the adapter only accepted `StructuredTool`, so path-coupled vision tools logged "Shuttle placement not supported ... running host-side" and read the host filesystem, failing on guest paths in an isolated sandbox. The wrapper now copies the tool instance and shuttles both its sync (`_run`) and async (`_arun`) entrypoints while preserving the schema, custom fields, and injected runtime arguments.
+- Path-coupled vision tools (`analyze_image`, `extract_text_from_image`) now run inside the sandbox instead of falling back to the host filesystem. Shuttle placement wraps custom `BaseTool` subclasses, preserving their schema, fields, and injected runtime arguments, so guest paths no longer fail in an isolated sandbox.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.10...v2.1.11
 
 ## [2.1.10] - 2026-12-03
 
