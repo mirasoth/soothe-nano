@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Shuttle placement now wraps custom `BaseTool` subclasses (e.g. `analyze_image`, `extract_text_from_image`) instead of passing them through host-side. Previously the adapter only accepted `StructuredTool`, so path-coupled vision tools logged "Shuttle placement not supported ... running host-side" and read the host filesystem, failing on guest paths in an isolated sandbox. The wrapper now copies the tool instance and shuttles both its sync (`_run`) and async (`_arun`) entrypoints while preserving the schema, custom fields, and injected runtime arguments.
+
 ## [2.1.10] - 2026-12-03
 
 ### Fixed

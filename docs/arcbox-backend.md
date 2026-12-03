@@ -239,6 +239,10 @@ Notes:
 - Shuttle copies are snapshots — no cross-call linear consistency, write-back is
   explicit, and transfers over `max_shuttle_bytes` error out instead of silently
   shipping large datasets.
+- The shuttle adapter wraps both `StructuredTool` (via `func`) and custom
+  `BaseTool` subclasses (via `_run` / `_arun`, e.g. the vision tools
+  `analyze_image` / `extract_text_from_image`). Custom tools are copied so their
+  schema, fields, and injected runtime arguments are preserved.
 
 ## 8. Execution semantics
 

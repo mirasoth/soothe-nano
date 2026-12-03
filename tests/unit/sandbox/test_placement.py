@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools.base import InjectedToolArg
+from pydantic import BaseModel, Field
 
 from soothe_nano.sandbox.placement import (
     PLACEMENT_DENY,
@@ -212,3 +214,232 @@ class TestShuttleAdapter:
 
         weird = Weird()
         assert wrap_shuttle_tool(weird, backend=object()) is weird
+
+
+class _FakeBackend:
+    """In-memory guest backend that records downloads and uploads."""
+
+    def __init__(self, content: bytes = b"GUEST-IMAGE") -> None:
+        from types import SimpleNamespace
+
+        self._content = content
+        self._ns = SimpleNamespace
+        self.downloads: list[str] = []
+        self.uploads: list[tuple[str, bytes]] = []
+
+    def download_files(self, paths: list[str]):
+        self.downloads.extend(paths)
+        return [self._ns(path=p, content=self._content, error=None) for p in paths]
+
+    def upload_files(self, pairs: list[tuple[str, bytes]]):
+        self.uploads.extend(pairs)
+        return [self._ns(path=p, error=None) for p, _ in pairs]
+
+
+def _make_custom_tool() -> Any:
+    """A custom BaseTool subclass mirroring AnalyzeImageTool's shape."""
+
+    class Args(BaseModel):
+        image_path: str = Field(...)
+        question: str | None = Field(None)
+
+    class CustomImageTool(BaseTool):
+        name: str = "shuttle_custom_image"
+        description: str = "custom image tool"
+        args_schema: type[BaseModel] = Args
+        workspace_root: str = "/workspace"
+
+        def _run(
+            self,
+            image_path: str,
+            question: str | None = None,
+            *,
+            runtime: Annotated[Any, InjectedToolArg()] = None,
+        ) -> str:
+            data = Path(image_path).read_bytes()
+            return f"sync {len(data)} bytes from {image_path} q={question} rt={runtime}"
+
+        async def _arun(
+            self,
+            image_path: str,
+            question: str | None = None,
+            *,
+            runtime: Annotated[Any, InjectedToolArg()] = None,
+        ) -> str:
+            data = Path(image_path).read_bytes()
+            return f"async {len(data)} bytes from {image_path} q={question} rt={runtime}"
+
+    return CustomImageTool()
+
+
+class TestShuttleCustomBaseTool:
+    """Custom BaseTool subclasses (e.g. AnalyzeImageTool) must be shuttled too.
+
+    Regression: the wrapper only accepted StructuredTool, so path-coupled custom
+    BaseTool tools ran host-side with a warning and failed on guest paths.
+    """
+
+    def test_wraps_custom_base_tool_not_passthrough(self, fake_meta) -> None:
+        fake_meta(
+            "shuttle_custom_image",
+            category="media",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+        tool = _make_custom_tool()
+        wrapped = wrap_shuttle_tool(tool, backend=_FakeBackend())
+        assert wrapped is not tool
+        assert type(wrapped) is type(tool)
+
+    def test_preserves_custom_fields_and_schema(self, fake_meta) -> None:
+        fake_meta(
+            "shuttle_custom_image",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+        tool = _make_custom_tool()
+        wrapped = wrap_shuttle_tool(tool, backend=_FakeBackend())
+        assert wrapped.name == tool.name
+        assert wrapped.description == tool.description
+        assert wrapped.args_schema is tool.args_schema
+        assert wrapped.workspace_root == "/workspace"
+        # injected-arg detection survives the wrap
+        assert wrapped._injected_args_keys == frozenset({"runtime"})
+        assert list(wrapped.get_input_schema().model_fields) == ["image_path", "question"]
+
+    def test_sync_invocation_shuttles_and_remaps(self, fake_meta) -> None:
+        fake_meta(
+            "shuttle_custom_image",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+        backend = _FakeBackend(content=b"IMGDATA")
+        wrapped = wrap_shuttle_tool(_make_custom_tool(), backend=backend)
+
+        out = wrapped.invoke({"image_path": "/workspace/pic.png", "question": "what?"})
+        assert backend.downloads == ["/workspace/pic.png"]
+        assert "sync 7 bytes" in out
+        assert "q=what?" in out
+        # No host temp path leaks; guest path is restored in the result.
+        assert "soothe-shuttle" not in out
+        assert "/workspace/pic.png" in out
+
+    async def test_async_invocation_shuttles_and_remaps(self, fake_meta) -> None:
+        fake_meta(
+            "shuttle_custom_image",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+        backend = _FakeBackend(content=b"IMGDATA")
+        wrapped = wrap_shuttle_tool(_make_custom_tool(), backend=backend)
+
+        out = await wrapped.ainvoke({"image_path": "/workspace/pic.png"})
+        assert backend.downloads == ["/workspace/pic.png"]
+        assert "async 7 bytes" in out
+        assert "soothe-shuttle" not in out
+        assert "/workspace/pic.png" in out
+
+    def test_write_back_uploads_for_custom_tool(self, fake_meta) -> None:
+        class Args(BaseModel):
+            image_path: str = Field(...)
+
+        class CustomWriteTool(BaseTool):
+            name: str = "shuttle_custom_write"
+            description: str = "d"
+            args_schema: type[BaseModel] = Args
+
+            def _run(
+                self,
+                image_path: str,
+                *,
+                runtime: Annotated[Any, InjectedToolArg()] = None,
+            ) -> str:
+                Path(image_path).write_bytes(b"EDITED")
+                return f"wrote {image_path}"
+
+        fake_meta(
+            "shuttle_custom_write",
+            outcome_type="file_write",
+            path_arg_keys=("image_path",),
+        )
+        backend = _FakeBackend(content=b"ORIGINAL")
+        wrapped = wrap_shuttle_tool(CustomWriteTool(), backend=backend)
+
+        out = wrapped.invoke({"image_path": "/workspace/out.bin"})
+        assert "wrote /workspace/out.bin" in out
+        assert backend.uploads == [("/workspace/out.bin", b"EDITED")]
+
+    def test_real_analyze_image_tool_is_shuttled(self) -> None:
+        """The reported AnalyzeImageTool must be wrapped, not passed through."""
+        from types import SimpleNamespace
+
+        from soothe_nano.toolkits.vision import AnalyzeImageTool
+
+        tool = AnalyzeImageTool(config=SimpleNamespace(), workspace_root="/workspace")
+        wrapped = wrap_shuttle_tool(tool, backend=_FakeBackend())
+        assert wrapped is not tool
+        assert type(wrapped) is AnalyzeImageTool
+        assert wrapped._injected_args_keys == frozenset({"runtime"})
+        assert list(wrapped.get_input_schema().model_fields) == ["image_path", "question"]
+
+    def test_injected_args_survive_fresh_recompute(self, fake_meta) -> None:
+        """A fresh ``_injected_args_keys`` recompute must still see InjectedToolArg.
+
+        The wrapper pins resolved (live) annotations, so detection does not depend
+        on the cached value inherited from the original tool.
+        """
+        fake_meta(
+            "shuttle_custom_image",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+        wrapped = wrap_shuttle_tool(_make_custom_tool(), backend=_FakeBackend())
+        wrapped.__dict__.pop("_injected_args_keys", None)
+        assert wrapped._injected_args_keys == frozenset({"runtime"})
+
+    def test_real_vision_tools_resolve_to_shuttle(self) -> None:
+        """Both vision tools are path-coupled and must resolve to shuttle."""
+        assert resolve_placement("analyze_image") == PLACEMENT_SHUTTLE
+        assert resolve_placement("extract_text_from_image") == PLACEMENT_SHUTTLE
+
+    def test_real_extract_text_tool_is_shuttled(self) -> None:
+        """ExtractTextFromImageTool has the same custom BaseTool shape."""
+        from types import SimpleNamespace
+
+        from soothe_nano.toolkits.vision import ExtractTextFromImageTool
+
+        tool = ExtractTextFromImageTool(config=SimpleNamespace(), workspace_root="/workspace")
+        wrapped = wrap_shuttle_tool(tool, backend=_FakeBackend())
+        assert wrapped is not tool
+        assert type(wrapped) is ExtractTextFromImageTool
+        assert wrapped._injected_args_keys == frozenset({"runtime"})
+
+    def test_download_failure_cleans_up_temp_dir(self, fake_meta, tmp_path, monkeypatch) -> None:
+        """A failed download must not leak the per-call host temp dir."""
+        import tempfile as _tempfile
+
+        fake_meta(
+            "shuttle_custom_image",
+            outcome_type="file_read",
+            path_arg_keys=("image_path",),
+        )
+
+        class FailBackend:
+            def download_files(self, paths):
+                from types import SimpleNamespace
+
+                return [SimpleNamespace(path=p, content=None, error="boom") for p in paths]
+
+        made: list[str] = []
+        real_mkdtemp = _tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*a, **kw):
+            path = real_mkdtemp(*a, **kw)
+            made.append(path)
+            return path
+
+        monkeypatch.setattr("soothe_nano.sandbox.placement.tempfile.mkdtemp", _tracking_mkdtemp)
+        wrapped = wrap_shuttle_tool(_make_custom_tool(), backend=FailBackend())
+        with pytest.raises(RuntimeError, match="shuttle download failed"):
+            wrapped.invoke({"image_path": "/workspace/pic.png"})
+        assert made and not any(Path(p).exists() for p in made)
