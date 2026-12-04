@@ -334,7 +334,8 @@ def test_is_simple_shell_search_command_detector() -> None:
         "rg -w foo src",
         "rg -t py foo src",
         "rg -uu foo .",
-        "rg -e foo -e bar src",
+        "rg -e 'foo|bar' src",
+        "rg -e 'a.*b' src",
         "rg --some-unknown-switch foo src",
     ],
 )
@@ -359,6 +360,9 @@ def test_rg_switches_the_grep_tool_lacks_are_not_redirected(command: str) -> Non
         "rg --glob=*.py foo src",
         "rg --no-config foo src",
         "rg -j 4 foo src",
+        "rg -e foo -e bar src",
+        "rg -e todo -e fixme -F src",
+        "rg --regexp todo --regexp fixme src",
     ],
 )
 def test_rg_invocations_the_grep_tool_reproduces_are_redirected(command: str) -> None:

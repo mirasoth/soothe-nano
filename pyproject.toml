@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "soothe-nano"
-version = "2.1.12"
+version = "2.1.13"
 description = "Soothe Nano — batteries-included SootheNanoAgent on deepagents"
 readme = "README.md"
 license = { text = "MIT" }
@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "soothe-deepagents>=0.8.6,<1.0.0",
+    "soothe-deepagents>=0.8.7,<1.0.0",
     "pydantic-settings>=2.0.0,<3.0.0",
     "pydantic>=2.0.0,<3.0.0",
     "jsonschema>=4.0.0,<5.0.0",

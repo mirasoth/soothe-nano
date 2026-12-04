@@ -48,7 +48,8 @@ _DEFAULT_READ_FILE_THRASH_THRESHOLD = 3
 _SIMPLE_SHELL_SEARCH_BINS = frozenset({"grep", "egrep", "fgrep", "ag"})
 _FIND_PATH_FLAGS = frozenset({"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"})
 # rg switches the native grep tool reproduces: literal pattern, count or
-# file-list output, a file glob filter, or presentation-only options.
+# file-list output, a file glob filter, presentation-only options, or
+# explicit `-e`/`--regexp` pattern args (the grep tool takes a pattern list).
 _RG_NATIVE_EQUIVALENT_FLAGS = frozenset(
     {
         "-F",
@@ -57,6 +58,8 @@ _RG_NATIVE_EQUIVALENT_FLAGS = frozenset(
         "--count",
         "-l",
         "--files-with-matches",
+        "-e",
+        "--regexp",
         "-g",
         "--glob",
         "-n",
@@ -227,6 +230,32 @@ def _first_positional_arg(tokens: list[str]) -> str | None:
     return None
 
 
+def _rg_pattern_args(tokens: list[str]) -> list[str]:
+    """Collect rg pattern arguments.
+
+    With `-e`/`--regexp` the patterns come from those flags (the first
+    positional is then the search path); otherwise the pattern is the first
+    positional token.
+    """
+    patterns: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok.startswith("--regexp="):
+            patterns.append(tok.split("=", 1)[1])
+        elif tok in {"-e", "--regexp"} and i + 1 < len(tokens):
+            patterns.append(tokens[i + 1])
+            i += 2
+            continue
+        i += 1
+    if patterns:
+        return patterns
+    positional = _first_positional_arg(tokens)
+    return [positional] if positional is not None else []
+
+
 def _pattern_looks_like_regex(pattern: str) -> bool:
     """True when pattern contains regex metacharacters (structural check)."""
     return any(ch in _RG_REGEX_METACHARS for ch in pattern)
@@ -243,15 +272,16 @@ def _is_simple_rg_search(tokens: list[str]) -> bool:
     False as soon as rg uses a switch outside the native-equivalent set
     (case folding, context lines, word or type filters, regex modes, ...) or a
     regex-shaped pattern without ``-F``; unknown switches are never treated as
-    reproducible.
+    reproducible. Multiple `-e` patterns redirect together: the grep tool
+    takes a pattern list with the same any-of semantics.
     """
     flags = _rg_flag_names(tokens)
     if not flags <= _RG_NATIVE_EQUIVALENT_FLAGS:
         return False
-    pattern = _first_positional_arg(tokens)
-    if pattern is None or flags & {"-F", "--fixed-strings"}:
+    patterns = _rg_pattern_args(tokens)
+    if flags & {"-F", "--fixed-strings"}:
         return True
-    return not _pattern_looks_like_regex(pattern)
+    return all(not _pattern_looks_like_regex(p) for p in patterns)
 
 
 def _is_simple_shell_search_command(command: str) -> bool:

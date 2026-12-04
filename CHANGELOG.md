@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.13] - 2026-12-04
+
+### Changed
+
+- `run_command` now redirects `rg -e`/`--regexp` calls to the native grep tool when every pattern is literal: the grep tool takes a pattern list with the same any-of semantics, so multi-alternative literal searches stop spawning extra shell calls. Regex-shaped `-e` patterns still stay on `rg`.
+- Dependency floor: `soothe-deepagents>=0.8.7` (multi-pattern grep tool).
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.12...v2.1.13
+
 ## [2.1.12] - 2026-12-04
 
 ### Fixed
