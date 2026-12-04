@@ -321,6 +321,54 @@ def test_is_simple_shell_search_command_detector() -> None:
     assert not _is_simple_shell_search_command("rg foo . | head -20")
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg -i foo src",
+        "rg --ignore-case foo src",
+        "rg -i -F foo src",
+        "rg -C 3 foo src",
+        "rg -A 2 foo src",
+        "rg -B 2 foo src",
+        "rg -n --context=2 foo src",
+        "rg -w foo src",
+        "rg -t py foo src",
+        "rg -uu foo .",
+        "rg -e foo -e bar src",
+        "rg --some-unknown-switch foo src",
+    ],
+)
+def test_rg_switches_the_grep_tool_lacks_are_not_redirected(command: str) -> None:
+    from soothe_nano.middleware.tool_optimization import (
+        _is_simple_shell_search_command,
+    )
+
+    assert not _is_simple_shell_search_command(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg foo src",
+        "rg -n foo src",
+        "rg -c foo src",
+        "rg -l foo src",
+        "rg -F a.b src",
+        "rg -F -c -l foo src",
+        "rg -g '*.py' foo src",
+        "rg --glob=*.py foo src",
+        "rg --no-config foo src",
+        "rg -j 4 foo src",
+    ],
+)
+def test_rg_invocations_the_grep_tool_reproduces_are_redirected(command: str) -> None:
+    from soothe_nano.middleware.tool_optimization import (
+        _is_simple_shell_search_command,
+    )
+
+    assert _is_simple_shell_search_command(command)
+
+
 @pytest.mark.asyncio
 async def test_empty_write_todos_short_circuited() -> None:
     from soothe_nano.middleware.tool_optimization import (

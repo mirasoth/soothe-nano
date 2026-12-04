@@ -47,8 +47,31 @@ _NATIVE_SEARCH_TOOLS = frozenset({"glob", "grep"})
 _DEFAULT_READ_FILE_THRASH_THRESHOLD = 3
 _SIMPLE_SHELL_SEARCH_BINS = frozenset({"grep", "egrep", "fgrep", "ag"})
 _FIND_PATH_FLAGS = frozenset({"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"})
-_RG_FIXED_FLAGS = frozenset({"-F", "--fixed-strings"})
-_RG_REGEX_FLAGS = frozenset({"-P", "--pcre2", "-e", "--regexp"})
+# rg switches the native grep tool reproduces: literal pattern, count or
+# file-list output, a file glob filter, or presentation-only options.
+_RG_NATIVE_EQUIVALENT_FLAGS = frozenset(
+    {
+        "-F",
+        "--fixed-strings",
+        "-c",
+        "--count",
+        "-l",
+        "--files-with-matches",
+        "-g",
+        "--glob",
+        "-n",
+        "--line-number",
+        "-N",
+        "--no-line-number",
+        "--no-heading",
+        "--heading",
+        "--color",
+        "--no-color",
+        "-j",
+        "--threads",
+        "--no-config",
+    }
+)
 _RG_REGEX_METACHARS = frozenset(".^$*+?{}[]|()\\")
 _SHELL_SEARCH_REDIRECT_MSG = (
     "Native search preferred: use the grep tool for content search and glob for "
@@ -209,12 +232,34 @@ def _pattern_looks_like_regex(pattern: str) -> bool:
     return any(ch in _RG_REGEX_METACHARS for ch in pattern)
 
 
+def _rg_flag_names(tokens: list[str]) -> set[str]:
+    """Return rg switch names from argv, folding ``--switch=value`` to ``--switch``."""
+    return {t.split("=", 1)[0] for t in tokens if t.startswith("-") and t != "--"}
+
+
+def _is_simple_rg_search(tokens: list[str]) -> bool:
+    """True when the native grep tool can reproduce this rg invocation.
+
+    False as soon as rg uses a switch outside the native-equivalent set
+    (case folding, context lines, word or type filters, regex modes, ...) or a
+    regex-shaped pattern without ``-F``; unknown switches are never treated as
+    reproducible.
+    """
+    flags = _rg_flag_names(tokens)
+    if not flags <= _RG_NATIVE_EQUIVALENT_FLAGS:
+        return False
+    pattern = _first_positional_arg(tokens)
+    if pattern is None or flags & {"-F", "--fixed-strings"}:
+        return True
+    return not _pattern_looks_like_regex(pattern)
+
+
 def _is_simple_shell_search_command(command: str) -> bool:
     """True when command is a simple shell content/path search to redirect.
 
-    Blocks grep/ag and literal-style rg/find. Allows compound pipelines and
-    rg invocations that clearly need regex (non-fixed-string with metacharacters
-    or explicit regex flags).
+    Blocks grep/ag, rg invocations the native grep tool can reproduce, and
+    find calls limited to path patterns. Allows compound pipelines, regex or
+    capability-enhanced rg, and other find invocations.
     """
     text = command.strip()
     if not text:
@@ -246,14 +291,7 @@ def _is_simple_shell_search_command(command: str) -> bool:
     if bin_name in _SIMPLE_SHELL_SEARCH_BINS:
         return True
     if bin_name == "rg":
-        if any(t in _RG_FIXED_FLAGS for t in rest):
-            return True
-        if any(t in _RG_REGEX_FLAGS for t in rest):
-            return False
-        pattern = _first_positional_arg(rest)
-        if pattern is not None and _pattern_looks_like_regex(pattern):
-            return False
-        return True
+        return _is_simple_rg_search(rest)
     if bin_name == "find":
         return any(t in _FIND_PATH_FLAGS for t in rest)
     return False

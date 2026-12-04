@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `run_command` no longer redirects `rg` calls that need a switch the native `grep` tool lacks (case-insensitive matching, context lines, word or type filters, ...). Only calls the native tool can reproduce are redirected, so the agent stops falling back to a literal search plus extra `read_file` calls.
 ## [2.1.11] - 2026-12-03
 
 ### Fixed
