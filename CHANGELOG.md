@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.14] - 2026-12-08
+
+### Fixed
+
+- Workspace backend caches are now scoped to the calling event loop, so hosts running one loop per worker thread no longer fail concurrent file edits with "Lock is bound to a different event loop"; loop-bound backends are released with their loop.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.13...v2.1.14
+
 ## [2.1.13] - 2026-12-04
 
 ### Changed
