@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
+import weakref
 from contextvars import Token
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -733,9 +736,38 @@ class WorkspaceAwareBackend(BackendProtocol):
 
 
 class WorkspaceBackendRegistry:
-    """Cache of `NormalizedPathBackend` per (workspace, virtual_mode, size cap)."""
+    """Cache of `NormalizedPathBackend` per (event loop, workspace, mode, size cap).
+
+    A `NormalizedPathBackend` owns loop-bound state: its `FilesystemBackend`
+    holds a `FileEditLockRegistry` whose `asyncio.Lock` objects bind to the
+    loop that first contends on them. Hosts that run one event loop per worker
+    thread must therefore never share a backend across loops, or an async edit
+    raises ``RuntimeError: ... is bound to a different event loop``.
+
+    Entries are kept per running loop in a `WeakKeyDictionary`, so a recycled
+    worker's backends are released with its loop. Callers with no running loop
+    (sync paths) share one process-wide store; its locks are never awaited.
+    """
 
     _backends: dict[str, NormalizedPathBackend] = {}
+    _loop_backends: weakref.WeakKeyDictionary[
+        asyncio.AbstractEventLoop, dict[str, NormalizedPathBackend]
+    ] = weakref.WeakKeyDictionary()
+    _lock = threading.Lock()
+
+    @classmethod
+    def _store_for_caller(cls) -> dict[str, NormalizedPathBackend]:
+        """Return the backend store owned by the caller's event loop."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return cls._backends
+        with cls._lock:
+            store = cls._loop_backends.get(loop)
+            if store is None:
+                store = {}
+                cls._loop_backends[loop] = store
+            return store
 
     @classmethod
     def get(
@@ -747,18 +779,24 @@ class WorkspaceBackendRegistry:
     ) -> NormalizedPathBackend:
         """Get or create a cached NormalizedPathBackend for a workspace."""
         cache_key = f"{workspace}:{virtual_mode}:{max_file_size_mb}"
-        if cache_key not in cls._backends:
-            cls._backends[cache_key] = NormalizedPathBackend(
-                root_dir=workspace,
-                virtual_mode=virtual_mode,
-                max_file_size_mb=max_file_size_mb,
-            )
-        return cls._backends[cache_key]
+        store = cls._store_for_caller()
+        backend = store.get(cache_key)
+        if backend is not None:
+            return backend
+        backend = NormalizedPathBackend(
+            root_dir=workspace,
+            virtual_mode=virtual_mode,
+            max_file_size_mb=max_file_size_mb,
+        )
+        with cls._lock:
+            return store.setdefault(cache_key, backend)
 
     @classmethod
     def clear(cls) -> None:
         """Clear the workspace backend cache."""
-        cls._backends.clear()
+        with cls._lock:
+            cls._backends.clear()
+            cls._loop_backends.clear()
 
 
 class FrameworkFilesystem:
