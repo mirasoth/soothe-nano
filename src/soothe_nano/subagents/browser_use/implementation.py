@@ -459,6 +459,7 @@ def _build_browser_use_graph(
                     use_vision=use_vision,
                     model=model_name,
                     model_role=browser_use_model_role(soothe_config),
+                    mode=browser_config.mode,
                     base_url=preview_first(str(llm_base_url or ""), 80) or "(default)",
                 )
                 _log_browser_event(
@@ -531,6 +532,7 @@ def _build_browser_use_graph(
                     llm=llm,
                     browser=browser_instance,
                     use_vision=use_vision,
+                    mode=browser_config.mode,
                 )
 
                 _log_browser_event(

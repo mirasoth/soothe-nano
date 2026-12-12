@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `browser_use` subagent config accepts `mode: default | ultrafast` (default `ultrafast`), enabling browser-use's AX-tree `bu` helpers; set `mode: default` to opt out.
+
+### Changed
+
+- Raise the `browser-use` floor to 1.0.12 for the latest 1.x browser runtime and agent fixes.
+
 ## [2.1.14] - 2026-12-08
 
 ### Fixed

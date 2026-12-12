@@ -5,6 +5,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from soothe_nano.config import SootheConfig
 from soothe_nano.subagents.browser_use import create_browser_use_subagent
 from soothe_nano.subagents.browser_use.config_model import BrowserUseSubagentConfig
@@ -124,3 +126,24 @@ def test_browser_use_subagent_cleanup_flag() -> None:
             soothe_config=SootheConfig(),
         )
         assert subagent_no_cleanup is not None
+
+
+def test_browser_use_config_accepts_ultrafast_mode() -> None:
+    """Ultrafast is the default mode; 'default' remains an explicit opt-out."""
+    assert BrowserUseSubagentConfig().mode == "ultrafast"
+    config = BrowserUseSubagentConfig(mode="ultrafast")
+    assert config.mode == "ultrafast"
+    assert BrowserUseSubagentConfig(mode="default").mode == "default"
+    with pytest.raises(ValueError, match="mode"):
+        BrowserUseSubagentConfig(mode="bogus")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mode", ["ultrafast", "default"])
+def test_browser_use_mode_reaches_agent(mode: str) -> None:
+    """The configured mode is accepted by the installed browser-use Agent."""
+    from browser_use import Agent
+    from browser_use.llm import ChatOpenAI
+
+    llm = ChatOpenAI(model="test-model", api_key="test-key")
+    agent = Agent(task="noop", llm=llm, mode=mode, use_vision=False)
+    assert agent.mode == mode

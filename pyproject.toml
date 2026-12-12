@@ -50,7 +50,7 @@ dependencies = [
     "langchain-tavily>=0.2.18",
     "tarzi>=0.2.3,<0.3.0",
     "deepxiv-sdk>=0.2.5",
-    "browser-use>=1.0.0,<2.0.0",
+    "browser-use>=1.0.12,<2.0.0",
     # browser-use 1.x pins google-genai to 2.x; langchain-google-genai 4.5+ needs
     # google-genai>=3.2 (via soothe-deepagents>=4.2.7). Cap keeps pip resolvable.
     "langchain-google-genai>=4.2.7,<4.5.0",

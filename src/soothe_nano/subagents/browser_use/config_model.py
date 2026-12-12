@@ -14,7 +14,7 @@ class BrowserUseSubagentConfig(BaseModel):
     a shared profile across invocations (keeps cookies/sessions); ``ephemeral``
     creates a fresh UUID-named profile per invocation and deletes it on exit
     (safe for concurrent browser tasks). ``synthesis_role`` drives the
-    post-run result quality gate.
+    post-run result quality gate. ``mode`` selects the browser-use agent mode.
 
     Example::
 
@@ -41,6 +41,10 @@ class BrowserUseSubagentConfig(BaseModel):
         ge=5.0,
         le=120.0,
         description="Timeout in seconds for browser_use synthesis call.",
+    )
+    mode: Literal["default", "ultrafast"] = Field(
+        default="ultrafast",
+        description="browser-use 1.x agent mode; 'ultrafast' enables the AX-tree `bu` helpers.",
     )
 
 
