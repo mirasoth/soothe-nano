@@ -119,6 +119,7 @@ Library examples live in `examples/`:
 5. `05_nano_full_composition_example.py` — Full composition
 6. `06_nano_computer_use_example.py` — Desktop GUI automation
 7. `07_nano_computer_use_weixin_favorites.py` — WeChat favorites harvesting
+8. `08_nano_browser_use_deep_research.py` — Headed-Chrome deep research via browser_use (ultrafast verification)
 
 LLM provider examples in `examples/llm/` (OpenAI, Gemini, OpenRouter, Anthropic, Ollama, DashScope/custom OpenAI-compatible endpoints, structured output, multi-provider factory):
 
