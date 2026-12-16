@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-16
+
+### Added
+
+- `init_tool_reuse_scope(scope_id)` drops a scope's tool-optimization state at execute-step start; `get_tool_reuse_metrics_snapshot()` accepts an optional `scope_id`.
+- Headed-Chrome `browser_use` deep research example (`examples/08_nano_browser_use_deep_research.py`).
+
+### Fixed
+
+- Tool-optimization gates now actually fire: lookup reuse, duplicate-lookup blocking, `read_file` thrash guidance and the native-search redirect kept their state in a `ContextVar`, which LangGraph's tool node reset on every concurrent call.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.1.15...v2.2.0
+
 ## [2.1.15] - 2026-12-12
 
 ### Added
