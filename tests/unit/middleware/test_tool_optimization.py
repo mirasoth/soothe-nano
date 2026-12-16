@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -371,6 +372,88 @@ def test_rg_invocations_the_grep_tool_reproduces_are_redirected(command: str) ->
     )
 
     assert _is_simple_shell_search_command(command)
+
+
+@pytest.mark.asyncio
+async def test_state_survives_concurrent_tool_calls() -> None:
+    """Gathered tool calls must share scope state (LangGraph's tool node shape)."""
+    from soothe_nano.middleware.tool_optimization import init_tool_reuse_scope
+
+    init_tool_reuse_scope("t8:execute:8")
+    middleware = ToolOptimizationMiddleware()
+    runtime = MagicMock()
+    runtime.config = {"configurable": {"thread_id": "t8", "checkpoint_ns": "execute:8"}}
+
+    async def _handler(req: ToolCallRequest) -> ToolMessage:
+        return ToolMessage(
+            content=f"slice:{req.tool_call['args']['offset']}",
+            tool_call_id=req.tool_call["id"],
+            name="read_file",
+        )
+
+    handler = AsyncMock(side_effect=_handler)
+
+    async def _read(offset: int, call_id: str) -> ToolMessage:
+        request = ToolCallRequest(
+            tool_call={
+                "name": "read_file",
+                "args": {"file_path": "/repo/planner.py", "offset": offset, "limit": 20},
+                "id": call_id,
+            },
+            tool=None,
+            state={"messages": []},
+            runtime=runtime,
+        )
+        result = await middleware.awrap_tool_call(request, handler)
+        assert isinstance(result, ToolMessage)
+        return result
+
+    results = await asyncio.gather(
+        _read(0, "functions.read_file:1"),
+        _read(20, "functions.read_file:2"),
+        _read(40, "functions.read_file:3"),
+    )
+
+    assert "Read thrash guidance" in str(results[-1].content)
+    assert handler.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_metrics_snapshot_reports_gathered_calls() -> None:
+    """The executor's snapshot must see counters written inside gathered calls."""
+    from soothe_nano.middleware.tool_optimization import (
+        get_tool_reuse_metrics_snapshot,
+        init_tool_reuse_scope,
+    )
+
+    init_tool_reuse_scope("t9:execute:9")
+    middleware = ToolOptimizationMiddleware()
+    runtime = MagicMock()
+    runtime.config = {"configurable": {"thread_id": "t9", "checkpoint_ns": "execute:9"}}
+    handler = AsyncMock(
+        return_value=ToolMessage(content="packages/x.py:1:foo", tool_call_id="c1", name="grep")
+    )
+
+    async def _grep(call_id: str) -> None:
+        await middleware.awrap_tool_call(
+            ToolCallRequest(
+                tool_call={
+                    "name": "grep",
+                    "args": {"pattern": "foo", "path": "/repo"},
+                    "id": call_id,
+                },
+                tool=None,
+                state={"messages": []},
+                runtime=runtime,
+            ),
+            handler,
+        )
+
+    await asyncio.gather(_grep("c1"), _grep("c2"))
+
+    snapshot = get_tool_reuse_metrics_snapshot("t9:execute:9")
+    assert snapshot["native_search_calls"] == 2
+    assert snapshot["cache_misses"] + snapshot["cache_hits"] == 2
 
 
 @pytest.mark.asyncio

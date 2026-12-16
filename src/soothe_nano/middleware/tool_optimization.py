@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import shlex
-from contextvars import ContextVar
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -133,10 +133,28 @@ class _ToolReuseState:
     recent_read_windows: list[_ReadFileWindow] = field(default_factory=list)
 
 
-_tool_reuse_state: ContextVar[_ToolReuseState | None] = ContextVar(
-    "tool_reuse_state",
-    default=None,
-)
+# Scope-keyed state shared process-wide. A ContextVar cannot work here:
+# LangGraph runs tool calls through `asyncio.gather`, so each call gets a
+# copied context and any `set()` inside it is invisible to sibling calls and
+# to the executor reading the snapshot afterwards.
+_MAX_TRACKED_SCOPES = 64
+_scope_states: OrderedDict[str, _ToolReuseState] = OrderedDict()
+_last_scope_id: str | None = None
+
+
+def _state_for_scope(scope_id: str) -> _ToolReuseState:
+    """Return the shared state for `scope_id`, creating it on first use."""
+    global _last_scope_id
+    state = _scope_states.get(scope_id)
+    if state is None:
+        state = _ToolReuseState(scope_id=scope_id)
+        _scope_states[scope_id] = state
+        while len(_scope_states) > _MAX_TRACKED_SCOPES:
+            _scope_states.popitem(last=False)
+    else:
+        _scope_states.move_to_end(scope_id)
+    _last_scope_id = scope_id
+    return state
 
 
 def _runtime_config_from_request(request: ToolCallRequest) -> dict[str, Any]:
@@ -341,9 +359,11 @@ def _scope_metrics(state: _ToolReuseState) -> dict[str, int]:
     }
 
 
-def get_tool_reuse_metrics_snapshot() -> dict[str, int]:
-    """Return per-scope tool reuse metrics from current async context."""
-    state = _tool_reuse_state.get()
+def get_tool_reuse_metrics_snapshot(scope_id: str | None = None) -> dict[str, int]:
+    """Return tool reuse metrics for `scope_id` (default: most recent scope)."""
+    state = _scope_states.get(scope_id) if scope_id else None
+    if state is None and scope_id is None and _last_scope_id is not None:
+        state = _scope_states.get(_last_scope_id)
     if state is None:
         return {
             "repeated_signature_calls": 0,
@@ -358,19 +378,12 @@ def get_tool_reuse_metrics_snapshot() -> dict[str, int]:
     return _scope_metrics(state)
 
 
-def _reset_scope_counters(state: _ToolReuseState, scope_id: str) -> None:
-    state.scope_id = scope_id
-    state.cache.clear()
-    state.last_signature = None
-    state.repeated_signature_calls = 0
-    state.cache_hits = 0
-    state.cache_misses = 0
-    state.duplicate_signature_blocked = 0
-    state.native_search_calls = 0
-    state.shell_search_fallback_blocked = 0
-    state.empty_write_todos_short_circuited = 0
-    state.read_file_thrash_guided = 0
-    state.recent_read_windows.clear()
+def init_tool_reuse_scope(scope_id: str) -> None:
+    """Drop any state for `scope_id` (call at execute-step start)."""
+    global _last_scope_id
+    _scope_states.pop(scope_id, None)
+    if _last_scope_id == scope_id:
+        _last_scope_id = None
 
 
 class ToolOptimizationMiddleware(AgentMiddleware):
@@ -379,8 +392,8 @@ class ToolOptimizationMiddleware(AgentMiddleware):
     Controls lookup-cache reuse for same-args calls, duplicate empty-result
     replay blocking, native-search-first policy (block simple shell
     grep/rg/find), empty ``write_todos`` short-circuit, and same-path
-    ``read_file`` thrash guidance. State is scoped per execute step via a
-    ``ContextVar``.
+    ``read_file`` thrash guidance. State is keyed by execute scope so it
+    survives the per-call context copies LangGraph's tool node creates.
 
     Example:
         mw = ToolOptimizationMiddleware()
@@ -414,13 +427,8 @@ class ToolOptimizationMiddleware(AgentMiddleware):
         tool_args = coerce_tool_call_args(tool_call.get("args"))
         tool_call_id = str(tool_call.get("id") or "")
 
-        state = _tool_reuse_state.get()
-        if state is None:
-            state = _ToolReuseState()
-            _tool_reuse_state.set(state)
         scope_id = _scope_id_for_request(request)
-        if state.scope_id != scope_id:
-            _reset_scope_counters(state, scope_id)
+        state = _state_for_scope(scope_id)
 
         if tool_name == "write_todos" and _empty_write_todos_payload(tool_args):
             state.empty_write_todos_short_circuited += 1
@@ -608,4 +616,8 @@ class ToolOptimizationMiddleware(AgentMiddleware):
         await resolve_pending_results(pending)
 
 
-__all__ = ["ToolOptimizationMiddleware", "get_tool_reuse_metrics_snapshot"]
+__all__ = [
+    "ToolOptimizationMiddleware",
+    "get_tool_reuse_metrics_snapshot",
+    "init_tool_reuse_scope",
+]
