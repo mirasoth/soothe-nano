@@ -102,6 +102,7 @@ class LLMClient(BaseLLMClient):
         self.temperature = temperature
 
     def _call_kwargs(self, **extra: Any) -> dict[str, Any]:
+        """Build litellm kwargs; callers may override model/temperature via *extra*."""
         kw: dict[str, Any] = {"model": self.model, "temperature": self.temperature}
         if self.api_base:
             kw["api_base"] = self.api_base
@@ -115,8 +116,7 @@ class LLMClient(BaseLLMClient):
             messages=messages,
             stream=stream,
             max_tokens=max_tokens,
-            temperature=temperature,
-            **self._call_kwargs(**kwargs),
+            **self._call_kwargs(temperature=temperature, **kwargs),
         )
         if stream:
             return r
@@ -127,8 +127,7 @@ class LLMClient(BaseLLMClient):
             messages=messages,
             stream=stream,
             max_tokens=max_tokens,
-            temperature=temperature,
-            **self._call_kwargs(**kwargs),
+            **self._call_kwargs(temperature=temperature, **kwargs),
         )
         if stream:
             return r
@@ -143,7 +142,6 @@ class LLMClient(BaseLLMClient):
         schema = response_model.model_json_schema()
         r = self._litellm.completion(
             messages=messages,
-            temperature=temperature,
             max_tokens=max_tokens,
             response_format={
                 "type": "json_schema",
@@ -153,7 +151,7 @@ class LLMClient(BaseLLMClient):
                     "schema": schema,
                 },
             },
-            **self._call_kwargs(**kwargs),
+            **self._call_kwargs(temperature=temperature, **kwargs),
         )
         content = r.choices[0].message.content
         try:
@@ -167,27 +165,24 @@ class LLMClient(BaseLLMClient):
 
     def embed(self, text: str) -> list[float]:
         r = self._litellm.embedding(
-            model=self.embed_model or self.model,
             input=[text],
-            **self._call_kwargs(),
+            **self._call_kwargs(model=self.embed_model or self.model),
         )
         return r.data[0]["embedding"]
 
     def embed_batch(self, chunks: list[str]) -> list[list[float]]:
         r = self._litellm.embedding(
-            model=self.embed_model or self.model,
             input=chunks,
-            **self._call_kwargs(),
+            **self._call_kwargs(model=self.embed_model or self.model),
         )
         return [d["embedding"] for d in r.data]
 
     def rerank(self, query: str, chunks: list[str]) -> list[tuple[float, int, str]]:
         """Rerank via litellm's rerank endpoint (DashScope text-rerank, Cohere, ...)."""
         r = self._litellm.rerank(
-            model=self.embed_model or self.model,
             query=query,
             documents=chunks,
-            **self._call_kwargs(),
+            **self._call_kwargs(model=self.embed_model or self.model),
         )
         out: list[tuple[float, int, str]] = []
         for item in r.results:

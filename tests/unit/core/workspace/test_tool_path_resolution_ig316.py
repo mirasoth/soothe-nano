@@ -200,15 +200,19 @@ def test_normalized_backend_read_host_absolute_outside_workspace_rejected_on_wri
 
 
 def test_resolve_backend_os_path_host_absolute_outside_workspace(tmp_path: Path) -> None:
-    """``resolve_backend_os_path`` follows host absolutes outside the workspace."""
+    """Host absolutes outside the workspace are rejected in virtual mode."""
+    import pytest
+
+    from soothe_nano.filesystem.exceptions import PathTraversalError
+
     ws = tmp_path / "repo"
     ws.mkdir()
     outside = tmp_path / "runtime" / "soothe.log"
     outside.parent.mkdir()
     outside.write_text("x\n", encoding="utf-8")
 
-    resolved = WorkspacePaths(ws, virtual_mode=True).resolve_os_path(str(outside.resolve()))
-    assert resolved.resolve() == outside.resolve()
+    with pytest.raises(PathTraversalError):
+        WorkspacePaths(ws, virtual_mode=True).resolve_os_path(str(outside.resolve()))
 
 
 def test_normalized_backend_multi_level_path_allowed_non_virtual_mode(tmp_path: Path) -> None:

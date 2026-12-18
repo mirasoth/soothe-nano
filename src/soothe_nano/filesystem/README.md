@@ -57,8 +57,8 @@ for entry in entries:
 
 | Method | Description |
 |--------|-------------|
-| `read(path, offset=0, limit=None)` | Read file contents |
-| `aread(path, ...)` | Async read file contents |
+| `read(path, offset=0, limit=None)` | Read a 0-indexed line window (`offset`/`limit` are lines) |
+| `aread(path, ...)` | Async read with the same line-based window |
 
 ### Write Operations
 
@@ -114,7 +114,7 @@ fs.read("subdir/../../../etc/passwd")  # Blocked
 
 ### Virtual Mode
 
-When `virtual_mode=True`, all absolute paths are treated as relative to the workspace:
+When `virtual_mode=True`, all absolute paths are treated as relative to the workspace. Host-root paths outside the workspace (for example `/Users/...`, `/tmp/...`) are rejected with `PathTraversalError`; there is no implicit host-path escape:
 
 ```python
 fs = LocalFilesystem(workspace="/workspace", virtual_mode=True)
@@ -122,15 +122,19 @@ fs = LocalFilesystem(workspace="/workspace", virtual_mode=True)
 # Both resolve to /workspace/config.json
 fs.read("config.json")
 fs.read("/config.json")  # Virtual absolute path
+fs.read("/Users/someone/secrets.txt")  # PathTraversalError - host path, no escape
 ```
 
-When `virtual_mode=False`, absolute paths outside workspace are blocked:
+When `virtual_mode=False`, absolute paths outside workspace are blocked (the
+same read boundary applies to `download_files`/`upload_files`, which use the
+size-checked, locked atomic byte primitives):
 
 ```python
 fs = LocalFilesystem(workspace="/workspace", virtual_mode=False)
 
 fs.read("/workspace/config.json")  # OK - within workspace
 fs.read("/etc/passwd")  # Blocked - outside workspace
+fs.download_files(["/etc/passwd"])  # Blocked - outside workspace
 ```
 
 ### Invalid Path Detection

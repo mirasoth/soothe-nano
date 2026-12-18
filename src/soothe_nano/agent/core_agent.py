@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from soothe_nano.agent.interaction_mode import InteractionMode
 from soothe_nano.protocols.core_agent import CoreAgentCapabilities
 from soothe_nano.utils.text_preview import log_preview
 
@@ -149,8 +150,11 @@ class SootheNanoAgent:
         capabilities: CoreAgentCapabilities | None = None,
         execute_graph: CompiledStateGraph | None = None,
         execute_graph_compiler: Callable[[], CompiledStateGraph] | None = None,
-        interaction_mode: str = "agent",
+        interaction_mode: InteractionMode = "agent",
     ) -> None:
+        if interaction_mode not in ("agent", "ask", "plan", "bypass"):
+            msg = f"Unsupported interaction mode: {interaction_mode!r}"
+            raise ValueError(msg)
         self._graph = graph
         self._execute_graph = execute_graph
         self._execute_graph_compiler = execute_graph_compiler
@@ -159,9 +163,7 @@ class SootheNanoAgent:
         self._planner = planner
         self._policy = policy
         self._subagents = list(subagents) if subagents else []
-        self._interaction_mode = (
-            interaction_mode if interaction_mode in ("agent", "ask") else "agent"
-        )
+        self._interaction_mode = interaction_mode
         if capabilities is None:
             capabilities = CoreAgentCapabilities(
                 subagents=tuple(str(getattr(subagent, "name", "")) for subagent in self._subagents),
@@ -213,8 +215,8 @@ class SootheNanoAgent:
         return self._policy
 
     @property
-    def interaction_mode(self) -> str:
-        """Active interaction mode for this compiled agent (``agent`` or ``ask``)."""
+    def interaction_mode(self) -> InteractionMode:
+        """Active interaction mode: agent, ask, plan, or bypass."""
         return self._interaction_mode
 
     @property
@@ -343,10 +345,11 @@ class SootheNanoAgent:
         self,
         config: RunnableConfig | None = None,
     ) -> Any:
-        if not self.can_read_graph_state:
+        graph = self.execution_graph
+        if _persisted_checkpointer(graph) is None:
             return None
         try:
-            return await self._graph.aget_state(config=_state_retrieval_config(config))
+            return await graph.aget_state(config=_state_retrieval_config(config))
         except ValueError as exc:
             if _is_benign_state_read_error(exc):
                 logger.debug("[Exec] Cannot get state: %s", exc)

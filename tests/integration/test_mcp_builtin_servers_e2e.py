@@ -159,15 +159,8 @@ async def test_mcp_builtins_config_resolution_end_to_end() -> None:
 
 @pytest.mark.integration
 async def test_websocket_transport_fails_fast_with_clear_error() -> None:
-    """A websocket-transport config (removed in mcp 2.x) raises instead of hanging."""
+    """A websocket-transport config (removed in mcp 2.x) is rejected at validation."""
     from soothe_nano.config.models import MCPServerConfig, MCPTransport
 
-    server = MCPServerConfig(
-        name="dead-ws", transport=MCPTransport.WEBSOCKET, url="ws://localhost:1/ws"
-    )
-    registry = MCPRegistry(servers=[server])
-    await asyncio.wait_for(registry.initialize(), timeout=30)
-    conn = registry.connection_status()["dead-ws"]
-    assert conn.status == "connect_failed"
-    assert conn.last_error and "websocket" in conn.last_error.lower()
-    await _shutdown(registry)
+    with pytest.raises(ValueError, match="websocket transport is not supported"):
+        MCPServerConfig(name="dead-ws", transport=MCPTransport.WEBSOCKET, url="ws://localhost:1/ws")

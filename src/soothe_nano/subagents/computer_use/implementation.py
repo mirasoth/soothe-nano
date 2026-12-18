@@ -294,10 +294,8 @@ def _check_macos_screen_recording_permission() -> dict[str, Any]:
     """Probe macOS Screen Recording permission (for pyautogui screenshots).
 
     On macOS, pyautogui's ``screenshot()`` returns a blank/permission-denied
-    image when Screen Recording is not granted. This helper returns the
-    current state. When Screen Recording is missing, the agent should use
-    the ``screencapture`` CLI fallback (which does not require the same
-    TCC entitlement for basic full-screen capture in many configurations).
+    image when Screen Recording is not granted. This helper captures a probe
+    region and inspects its pixels to report that state for triage logging.
 
     Returns:
         A dict with keys ``platform``, ``supported``, ``screen_recording_granted``,
@@ -312,11 +310,9 @@ def _check_macos_screen_recording_permission() -> dict[str, Any]:
             "detail": "not_darwin",
         }
 
-    # Heuristic: capture a 1x1 pixel region to /dev/null-ish temp file and
-    # check whether the result is non-trivial. A blank (all-zero) image
-    # indicates Screen Recording is missing. This is the same signal
-    # pyautogui itself uses; we replicate it pre-flight so the backend can
-    # decide whether to route to ``screencapture``.
+    # Capture a 1x1 pixel region and inspect its pixels: an all-zero image
+    # indicates Screen Recording is missing. This is the same signal pyautogui
+    # itself uses; we replicate it pre-flight for triage logging.
     try:
         import tempfile as _tempfile
 
@@ -339,9 +335,14 @@ def _check_macos_screen_recording_permission() -> dict[str, Any]:
                     "screen_recording_granted": False,
                     "detail": "screencapture_failed",
                 }
-            # Read the pixel; a 1x1 PNG should be a few hundred bytes.
-            size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
-            granted = size > 0
+            # Inspect pixel content: a blank (all-zero) capture means the
+            # terminal lacks the Screen Recording entitlement.
+            from PIL import Image
+
+            with Image.open(tmp) as image:
+                rgb = image.convert("RGB")
+                blank = not rgb.getbbox()
+            granted = not blank
             return {
                 "platform": "darwin",
                 "supported": True,
@@ -1261,7 +1262,6 @@ def _build_computer_use_graph(
     async def _run_computer_use_async(state: _ComputerUseState | dict[str, Any]) -> dict[str, Any]:
         import uuid
 
-        screenshots_dir = str(get_computer_screenshots_dir())
         run_id = uuid.uuid4().hex[:8]
 
         run_t0 = time.perf_counter()
@@ -1318,64 +1318,14 @@ def _build_computer_use_graph(
 
             # Initialize backend if not provided
             if backend_instance is None:
-                # Resolve the effective backend. The config exposes two knobs
-                # (``backend`` legacy + ``input_mode`` documented); prefer the
-                # documented ``input_mode`` when set, falling back to ``backend``.
                 effective_mode = (
                     computer_config.input_mode
                     if computer_config.input_mode != "auto"
                     else computer_config.backend
                 )
-                # ``auto`` → pyautogui on all platforms (osascript not yet
-                # implemented). When ``input_mode`` is non-auto, honor it.
-                if effective_mode in ("auto", "pyautogui"):
-                    try:
-                        backend_instance = _PyAutoGUIBackend(
-                            screenshots_dir=screenshots_dir,
-                            coordinate_scale=computer_config.coordinate_scale,
-                            screenshot_source=computer_config.screenshot_source,
-                            screenshot_format=computer_config.screenshot_format,
-                            screenshot_quality=computer_config.screenshot_quality,
-                        )
-                        _log_computer_event(
-                            "backend_ready",
-                            run_id=run_id,
-                            backend="pyautogui",
-                            coordinate_scale=computer_config.coordinate_scale,
-                            screenshot_source=computer_config.screenshot_source,
-                            screenshot_format=computer_config.screenshot_format,
-                        )
-                        if not backend_instance.input_available():
-                            logger.error(
-                                "computer_use event=input_unavailable run_id=%s reason=%s",
-                                run_id,
-                                _PYAUTOGUI_MISSING_HINT,
-                            )
-                        # Surface macOS permission state so triage can see why
-                        # clicks no-op or screenshots come back blank.
-                        ax = _check_macos_accessibility_permission()
-                        sr = _check_macos_screen_recording_permission()
-                        if ax.get("supported"):
-                            _log_computer_event(
-                                "permission_probe",
-                                run_id=run_id,
-                                accessibility=ax.get("accessibility_granted"),
-                                screen_recording=sr.get("screen_recording_granted"),
-                                ax_detail=ax.get("detail"),
-                                sr_detail=sr.get("detail"),
-                            )
-                    except ImportError as e:
-                        _log_computer_event(
-                            "backend_missing",
-                            run_id=run_id,
-                            backend="pyautogui",
-                            error=str(e),
-                        )
-                        backend_instance = _DesktopInputBackend()
-                elif effective_mode == "osascript":
-                    # osascript backend not yet implemented (see audit LYZ-01
-                    # gap B1). Fall back to pyautogui so the subagent still
-                    # runs rather than hard-failing on every action.
+                if effective_mode == "osascript":
+                    # osascript is not implemented; the shared resolver maps it
+                    # to pyautogui. Record the fallback for triage.
                     _log_computer_event(
                         "backend_fallback",
                         run_id=run_id,
@@ -1383,21 +1333,39 @@ def _build_computer_use_graph(
                         actual="pyautogui",
                         reason="osascript not yet implemented",
                     )
-                    try:
-                        backend_instance = _PyAutoGUIBackend(
-                            screenshots_dir=screenshots_dir,
-                            coordinate_scale=computer_config.coordinate_scale,
-                            screenshot_source=computer_config.screenshot_source,
-                            screenshot_format=computer_config.screenshot_format,
-                            screenshot_quality=computer_config.screenshot_quality,
+                backend_instance = resolve_computer_use_backend(computer_config)
+                if isinstance(backend_instance, _PyAutoGUIBackend):
+                    _log_computer_event(
+                        "backend_ready",
+                        run_id=run_id,
+                        backend="pyautogui",
+                        coordinate_scale=computer_config.coordinate_scale,
+                        screenshot_source=computer_config.screenshot_source,
+                        screenshot_format=computer_config.screenshot_format,
+                    )
+                    if not backend_instance.input_available():
+                        logger.error(
+                            "computer_use event=input_unavailable run_id=%s reason=%s",
+                            run_id,
+                            _PYAUTOGUI_MISSING_HINT,
                         )
-                    except ImportError:
-                        backend_instance = _DesktopInputBackend()
-                else:
-                    backend_instance = _DesktopInputBackend()
+                    # Surface macOS permission state so triage can see why
+                    # clicks no-op or screenshots come back blank.
+                    ax = _check_macos_accessibility_permission()
+                    sr = _check_macos_screen_recording_permission()
+                    if ax.get("supported"):
+                        _log_computer_event(
+                            "permission_probe",
+                            run_id=run_id,
+                            accessibility=ax.get("accessibility_granted"),
+                            screen_recording=sr.get("screen_recording_granted"),
+                            ax_detail=ax.get("detail"),
+                            sr_detail=sr.get("detail"),
+                        )
 
             history = _StepHistory()
             last_step_wall = time.perf_counter()
+            last_screenshot_wall = time.perf_counter()
             latest_screenshot: str | None = None
             screen_size: tuple[int, int] | None = None
             consecutive_observations = 0
@@ -1411,6 +1379,7 @@ def _build_computer_use_graph(
                     int(initial_observation.get("width") or 0),
                     int(initial_observation.get("height") or 0),
                 )
+                last_screenshot_wall = time.perf_counter()
 
             for step_idx in range(resolved_max_steps):
                 try:
@@ -1463,6 +1432,20 @@ def _build_computer_use_graph(
                             int(observation.get("width") or 0),
                             int(observation.get("height") or 0),
                         )
+                        last_screenshot_wall = time.perf_counter()
+                    elif computer_config.screenshot_interval_s > 0:
+                        # Keep the model's view fresh even when the model
+                        # repeatedly chooses observe-only/no-op actions.
+                        elapsed = time.perf_counter() - last_screenshot_wall
+                        if elapsed >= computer_config.screenshot_interval_s:
+                            periodic = await _capture_observation(backend=backend_instance)
+                            if periodic is not None:
+                                latest_screenshot = str(periodic["path"])
+                                screen_size = (
+                                    int(periodic.get("width") or 0),
+                                    int(periodic.get("height") or 0),
+                                )
+                                last_screenshot_wall = time.perf_counter()
 
                     now = time.perf_counter()
                     wall_since_prev = now - last_step_wall
@@ -1672,7 +1655,7 @@ def resolve_computer_use_backend(
         pyautogui is importable, else the no-op base).
     """
     cfg = computer_config or ComputerUseSubagentConfig()
-    screenshots_dir = str(get_computer_screenshots_dir())
+    screenshots_dir = cfg.screenshots_dir or str(get_computer_screenshots_dir())
 
     effective_mode = cfg.input_mode if cfg.input_mode != "auto" else cfg.backend
     # ``auto`` → pyautogui on all platforms (osascript not yet implemented).

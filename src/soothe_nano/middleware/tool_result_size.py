@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -332,20 +333,21 @@ class ToolResultStorageMiddleware(AgentMiddleware):
         self._preview_chars = preview_chars
         self._retention_days = max(0, int(retention_days))
         self._retention_swept = False
+        self._fallback_session_id = f"session-{uuid.uuid4().hex[:16]}"
 
     def _resolve_session_id(self, request: Any) -> str:
-        """Prefer the live thread/loop id from request state over the static one.
-
-        This keeps each session's persisted results in its own subdirectory
-        instead of a shared bucket when the stack builder could not know the
-        session id at construction time.
-        """
+        """Prefer the live thread/loop id from request state over the static one."""
         state = getattr(request, "state", None)
         if isinstance(state, dict):
             sid = str(state.get("thread_id") or state.get("loop_id") or "")
             if sid:
                 return sid
         return self._session_id
+
+    def _storage_session_id(self, request: Any) -> str:
+        """Return a non-empty bucket id; never persist into a shared empty bucket."""
+        sid = self._resolve_session_id(request)
+        return sid if sid else self._fallback_session_id
 
     async def _maybe_sweep_retention_once(self) -> None:
         """Run the stale-file sweep once per middleware instance (off-loop)."""
@@ -380,7 +382,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
             await self._maybe_sweep_retention_once()
             return await amaybe_persist_tool_result(
                 result,
-                self._resolve_session_id(request),
+                self._storage_session_id(request),
                 Path(self._workspace_root),
                 self._persist_threshold,
                 self._preview_chars,
@@ -391,7 +393,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
             if isinstance(update, dict):
                 messages = update.get("messages")
                 if isinstance(messages, list):
-                    session_id = self._resolve_session_id(request)
+                    session_id = self._storage_session_id(request)
                     patched: list[Any] = []
                     changed = False
                     for msg in messages:
@@ -443,7 +445,7 @@ class ToolResultStorageMiddleware(AgentMiddleware):
 
         candidates.sort(key=lambda x: x[2], reverse=True)
 
-        session_id = self._resolve_session_id(request)
+        session_id = self._storage_session_id(request)
         patched = list(messages)
         changed = False
         for idx, msg, size in candidates:

@@ -116,6 +116,26 @@ def test_registry_refcount_closes_once(tmp_path: Path) -> None:
         a.run_write_sync(lambda c: None)
 
 
+def test_reused_runtime_applies_late_connection_hook(tmp_path: Path) -> None:
+    db = tmp_path / "hook.db"
+    first = SqliteRuntimeRegistry.acquire(db)
+    first.run_write_sync(lambda c: c.execute("CREATE TABLE t (id INTEGER)"))
+
+    def hook(conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA user_version = 7")
+
+    second = SqliteRuntimeRegistry.acquire(db, configure_connection=hook)
+    assert second is first
+    assert first.run_read_sync(lambda c: int(c.execute("PRAGMA user_version").fetchone()[0])) == 7
+
+    def check_new(conn: sqlite3.Connection) -> int:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    assert first.run_read_sync(check_new) == 7
+    SqliteRuntimeRegistry.release_sync(db)
+    SqliteRuntimeRegistry.release_sync(db)
+
+
 @pytest.mark.asyncio
 async def test_async_run_write_read(tmp_path: Path) -> None:
     db = tmp_path / "async.db"

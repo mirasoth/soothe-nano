@@ -125,20 +125,15 @@ class TestTransportFactoryAuthHeaders:
         assert spec["headers"]["Authorization"] == "Bearer token456"
         assert spec["headers"]["X-Api-Key"] == "api-key-xyz"
 
-    def test_websocket_transport_no_auth_headers(self) -> None:
-        """Test WebSocket transport does not include auth headers (not supported in spec)."""
-        server = MCPServerConfig(
-            name="ws",
-            transport=MCPTransport.WEBSOCKET,
-            url="wss://ws.example.com/mcp",
-            auth=MCPAuthHeaders(headers={"Authorization": "Bearer ws-token"}),
-        )
-        spec = make_connection_spec(server)
-
-        assert spec["transport"] == "websocket"
-        assert spec["url"] == "wss://ws.example.com/mcp"
-        # WebSocket spec does not include headers
-        assert "headers" not in spec or spec.get("headers") is None
+    def test_websocket_transport_rejected(self) -> None:
+        """WebSocket transport is rejected during config validation."""
+        with pytest.raises(ValueError, match="websocket transport is not supported"):
+            MCPServerConfig(
+                name="ws",
+                transport=MCPTransport.WEBSOCKET,
+                url="wss://ws.example.com/mcp",
+                auth=MCPAuthHeaders(headers={"Authorization": "Bearer ws-token"}),
+            )
 
     def test_stdio_transport_no_auth_headers(self) -> None:
         """Test stdio transport does not include auth headers."""
@@ -304,19 +299,13 @@ class TestMCPRegistryAuthIntegration:
                 assert spec["headers"]["Authorization"] == "Bearer http-token-def"
 
     @pytest.mark.asyncio
-    async def test_registry_no_auth_for_stdio_and_websocket(self) -> None:
-        """Test MCPRegistry does not apply auth headers to stdio and websocket transports."""
+    async def test_registry_no_auth_for_stdio(self) -> None:
+        """Test MCPRegistry does not apply auth headers to stdio connections."""
         servers = [
             MCPServerConfig(
                 name="stdio-server",
                 command="npx",
                 args=["-y", "@modelcontextprotocol/server-filesystem"],
-            ),
-            MCPServerConfig(
-                name="ws-server",
-                transport=MCPTransport.WEBSOCKET,
-                url="wss://ws.example.com/mcp",
-                auth=MCPAuthHeaders(headers={"Authorization": "Bearer ignored"}),
             ),
         ]
 
@@ -325,7 +314,7 @@ class TestMCPRegistryAuthIntegration:
         mock_client = MagicMock()
         mock_session = AsyncMock()
 
-        async def mock_session_context(name, auto_initialize=True):
+        def mock_session_context(name, auto_initialize=True):
             class SessionContext:
                 async def __aenter__(self):
                     return mock_session
@@ -336,23 +325,19 @@ class TestMCPRegistryAuthIntegration:
             return SessionContext()
 
         mock_client.session = mock_session_context
+        mock_client.get_tools = AsyncMock(return_value=[])
 
-        with patch("soothe_nano.mcp.mcp_client.MultiServerMCPClient", return_value=mock_client):
+        with patch(
+            "soothe_nano.mcp.mcp_client.MultiServerMCPClient", return_value=mock_client
+        ) as _patched_client:
             await registry.initialize()
 
-            connections = mock_client.call_args_list[0][0][0] if mock_client.call_args_list else {}
-
-            # Stdio should have no headers
-            if "stdio-server" in connections:
-                stdio_spec = connections["stdio-server"]
-                assert stdio_spec["transport"] == "stdio"
-                assert stdio_spec.get("headers") is None
-
-            # WebSocket should have no headers (per current spec)
-            if "ws-server" in connections:
-                ws_spec = connections["ws-server"]
-                assert ws_spec["transport"] == "websocket"
-                assert ws_spec.get("headers") is None
+            assert _patched_client.call_args_list, "MultiServerMCPClient was not constructed"
+            connections = _patched_client.call_args_list[0][0][0]
+            assert "stdio-server" in connections
+            stdio_spec = connections["stdio-server"]
+            assert stdio_spec["transport"] == "stdio"
+            assert stdio_spec.get("headers") is None
 
     @pytest.mark.asyncio
     async def test_registry_multiple_servers_with_different_auth(

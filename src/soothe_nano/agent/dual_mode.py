@@ -36,9 +36,19 @@ logger = logging.getLogger(__name__)
 
 ModeFactory = Callable[[InteractionMode], SootheNanoAgent]
 
+_ALL_MODES: frozenset[str] = frozenset({"agent", "ask", "plan", "bypass"})
+
+
+def _validate_mode(mode: InteractionMode) -> InteractionMode:
+    """Return a supported mode or reject it loudly."""
+    if mode not in _ALL_MODES:
+        msg = f"Unsupported interaction mode: {mode!r}"
+        raise ValueError(msg)
+    return mode
+
 
 class DualModeCoreAgent:
-    """Routes calls to lazily compiled AGENT and ASK CoreAgent graphs.
+    """Routes calls to lazily compiled CoreAgent graphs, one per mode.
 
     The first mode used for a given ``thread_id`` is pinned. A later call that
     requests a different mode for the same thread raises ``ValueError``. Pass a
@@ -53,7 +63,7 @@ class DualModeCoreAgent:
         config: Any | None = None,
     ) -> None:
         self._factory = factory
-        self._default_mode = default_mode if default_mode in ("agent", "ask") else "agent"
+        self._default_mode = _validate_mode(default_mode)
         self._config = config
         self._agents: dict[InteractionMode, SootheNanoAgent] = {}
         self._thread_modes: dict[str, InteractionMode] = {}
@@ -72,7 +82,7 @@ class DualModeCoreAgent:
 
     def materialize(self, mode: InteractionMode | None = None) -> SootheNanoAgent:
         """Compile (if needed) and return the agent for ``mode``."""
-        resolved = mode if mode in ("agent", "ask") else self._default_mode
+        resolved = _validate_mode(mode) if mode is not None else self._default_mode
         agent = self._agents.get(resolved)
         if agent is None:
             agent = self._factory(resolved)
@@ -94,10 +104,10 @@ class DualModeCoreAgent:
             configurable = {}
         raw = configurable.get("interaction_mode")
         requested: InteractionMode
-        if raw in ("agent", "ask"):
-            requested = raw
-        else:
+        if raw is None:
             requested = self._default_mode
+        else:
+            requested = _validate_mode(raw)
 
         thread_id = configurable.get("thread_id")
         if not isinstance(thread_id, str) or not thread_id.strip():
@@ -262,8 +272,9 @@ def create_dual_mode_nano_agent(
     mcp_registry: Any | None = None,
     core_agent_kind: str | None = None,
     default_mode: InteractionMode | None = None,
+    session_id: str | None = None,
 ) -> DualModeCoreAgent:
-    """Build a DualModeCoreAgent that compiles AGENT and ASK graphs on demand.
+    """Build a DualModeCoreAgent that compiles mode-specific graphs on demand.
 
     Shared kwargs (checkpointer, store, backend, mcp) are reused for both modes.
     Graphs are not compiled until first use of that mode.
@@ -288,6 +299,7 @@ def create_dual_mode_nano_agent(
             mcp_registry=mcp_registry,
             core_agent_kind=core_agent_kind,
             interaction_mode=mode,
+            session_id=session_id,
         )
 
     return DualModeCoreAgent(

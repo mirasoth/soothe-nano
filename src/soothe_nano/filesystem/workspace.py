@@ -215,13 +215,11 @@ class WorkspaceFilesystem(UnifiedFilesystem):
     # Path Operations
     # ========================================================================
 
-    def resolve_path(self, path: str, *, allow_host_absolute: bool = False) -> Path:
+    def resolve_path(self, path: str) -> Path:
         """Resolve a path relative to workspace.
 
         Args:
             path: Input path (may be absolute, relative, or virtual).
-            allow_host_absolute: When `True`, host-root absolutes outside the
-                workspace resolve to the real on-disk path (read-only ops).
 
         Returns:
             Resolved Path object.
@@ -230,7 +228,7 @@ class WorkspaceFilesystem(UnifiedFilesystem):
             InvalidPathError: If path contains invalid characters.
             PathTraversalError: If path attempts to escape workspace.
         """
-        return self._local_fs.resolve_path(path, allow_host_absolute=allow_host_absolute)
+        return self._local_fs.resolve_path(path)
 
     def exists(self, path: str) -> bool:
         """Check if a path exists."""
@@ -270,6 +268,10 @@ class WorkspaceFilesystem(UnifiedFilesystem):
         """Async read file contents."""
         return await self._local_fs.aread(path, offset=offset, limit=limit, encoding=encoding)
 
+    def read_bytes_bounded(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        """Read file bytes under the size cap and edit lock."""
+        return self._local_fs.read_bytes_bounded(path, max_bytes=max_bytes)
+
     # ========================================================================
     # Write Operations
     # ========================================================================
@@ -295,6 +297,12 @@ class WorkspaceFilesystem(UnifiedFilesystem):
     ) -> WriteResult:
         """Async write content to file."""
         return await self._local_fs.awrite(path, content, encoding=encoding, backup=backup)
+
+    def write_bytes_atomic(
+        self, path: str, content: bytes, *, max_bytes: int | None = None
+    ) -> None:
+        """Write bytes under the edit lock with an atomic replace."""
+        self._local_fs.write_bytes_atomic(path, content, max_bytes=max_bytes)
 
     # ========================================================================
     # Edit Operations

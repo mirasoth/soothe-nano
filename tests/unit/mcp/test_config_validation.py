@@ -42,14 +42,14 @@ class TestMCPServerConfigValidation:
         )
         assert cfg.transport == MCPTransport.STREAMABLE_HTTP
 
-    def test_websocket_config_valid(self) -> None:
-        """Valid websocket config."""
-        cfg = MCPServerConfig(
-            name="ws",
-            transport=MCPTransport.WEBSOCKET,
-            url="wss://ws.example.com/mcp",
-        )
-        assert cfg.transport == MCPTransport.WEBSOCKET
+    def test_websocket_config_rejected(self) -> None:
+        """Websocket transport is rejected at config validation."""
+        with pytest.raises(ValueError, match="websocket transport is not supported"):
+            MCPServerConfig(
+                name="ws",
+                transport=MCPTransport.WEBSOCKET,
+                url="wss://ws.example.com/mcp",
+            )
 
     def test_stdio_requires_command(self) -> None:
         """Stdio transport requires command."""

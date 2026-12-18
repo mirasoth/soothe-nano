@@ -2,7 +2,10 @@
 
 import asyncio
 import os
+import sqlite3
 import tempfile
+
+import pytest
 
 
 def _run(coro):
@@ -150,8 +153,8 @@ class TestSQLiteVecStoreUnit:
             _run(store.create_collection(vector_size=4))
             _run(store.insert(vectors=[[1.0, 0.0, 0.0, 0.0]]))
             _run(store.delete_collection())
-            records = _run(store.list_records())
-            assert len(records) == 0
+            with pytest.raises(sqlite3.OperationalError, match="no such table"):
+                _run(store.list_records())
         finally:
             _run(store.close())
             os.unlink(tmp_path)

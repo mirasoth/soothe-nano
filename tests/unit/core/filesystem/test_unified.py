@@ -105,17 +105,17 @@ class TestUnifiedFilesystem:
         assert result.file_data["encoding"] == "utf-8"
 
     def test_read_with_offset(self, temp_workspace: LocalFilesystem) -> None:
-        """Test reading with offset."""
-        temp_workspace.write("offset.txt", "ABCDEFGHIJ")
+        """Test reading with offset (0-indexed lines)."""
+        temp_workspace.write("offset.txt", "A\nB\nC\nD\nE\nF\n")
         result = temp_workspace.read("offset.txt", offset=5)
-        assert _read_text(result) == "FGHIJ"
+        assert _read_text(result) == "F\n"
 
     def test_read_with_limit(self, temp_workspace: LocalFilesystem) -> None:
-        """Test reading with limit."""
-        temp_workspace.write("limit.txt", "ABCDEFGHIJ")
+        """Test reading with limit (maximum lines)."""
+        temp_workspace.write("limit.txt", "A\nB\nC\nD\nE\nF\n")
         result = temp_workspace.read("limit.txt", limit=5)
-        assert _read_text(result) == "ABCDE"
-        assert len(_read_text(result)) == 5
+        assert _read_text(result) == "A\nB\nC\nD\nE\n"
+        assert len(_read_text(result).splitlines()) == 5
 
     def test_read_not_found(self, temp_workspace: LocalFilesystem) -> None:
         """Test reading non-existent file."""

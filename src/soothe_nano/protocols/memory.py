@@ -27,7 +27,7 @@ class MemoryItem(BaseModel):
     source_thread: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     tags: list[str] = Field(default_factory=list)
-    importance: float = 0.5
+    importance: float = Field(0.5, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

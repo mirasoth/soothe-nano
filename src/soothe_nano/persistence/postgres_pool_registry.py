@@ -117,8 +117,12 @@ class PostgresPoolRegistry:
     async def open_all(self) -> None:
         """Open all database pools and run schema initialization."""
         async with _async_lock:
-            if self._opened and all(
-                p is not None and not getattr(p, "closed", True) for p in self._pools.values()
+            if (
+                self._pools
+                and self._opened
+                and all(
+                    p is not None and not getattr(p, "closed", True) for p in self._pools.values()
+                )
             ):
                 return
 

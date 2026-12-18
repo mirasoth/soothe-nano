@@ -5,9 +5,14 @@ using the MemU memory agent system. It bridges the action-based MemU architectur
 with the standard memory store API.
 """
 
+import asyncio
 import json
 import logging
+import math
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -53,6 +58,9 @@ class MemuMemoryStore:
         # reads never re-parse the mappings file and batch writes coalesce.
         self._mappings_cache: dict[str, dict[str, Any]] | None = None
         self._batch_depth = 0
+        self._mappings_lock = threading.RLock()
+        self._embedding_lock = asyncio.Lock()
+        self._embedding_cache: dict[str, list[float]] = {}
 
         # Initialize LLM client if not provided
         if llm_client is None:
@@ -191,27 +199,31 @@ class MemuMemoryStore:
     # Batch Operations
     # ==========================================
 
-    async def add_many(self, memory_items: list[MemoryItem]) -> list[str]:
-        """Add multiple memory items in a batch operation.
+    async def add_many(self, memory_items: list[MemoryItem]) -> list[str | None]:
+        """Add items as a batch; return None for failures.
 
-        Mapping writes coalesce: the mappings file is written once after the
-        batch instead of once per item.
+        Mapping writes coalesce into a single file write after the batch.
         """
-        results = []
-        self._batch_depth += 1
-        try:
-            for item in memory_items:
+        results: list[str | None] = [None] * len(memory_items)
+        with self._batch_scope():
+            for index, item in enumerate(memory_items):
                 try:
-                    memory_id = await self.add(item)
-                    results.append(memory_id)
+                    results[index] = await self.add(item)
                 except Exception:
-                    logger.exception("Error adding memory item in batch")
-                    # Continue with other items
-                    results.append(str(uuid.uuid4()))  # Generate placeholder ID
-        finally:
-            self._batch_depth -= 1
-            self._flush_mappings()
+                    logger.exception("Error adding memory item %s in batch", item.id)
         return results
+
+    @contextmanager
+    def _batch_scope(self) -> Iterator[None]:
+        """Coalesce mapping writes for one batch."""
+        with self._mappings_lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            with self._mappings_lock:
+                self._batch_depth -= 1
+            self._flush_mappings()
 
     async def delete_many(self, memory_ids: list[str]) -> int:
         """Delete multiple memory items in a batch operation."""
@@ -290,52 +302,74 @@ class MemuMemoryStore:
         memory_types: list[str] | None = None,
         filters: MemoryFilter | None = None,
     ) -> list[SearchResult]:
-        """Perform semantic search across memory items."""
+        """Search by embedding cosine similarity when configured, else text overlap."""
         try:
-            # Get all items first
             all_items = await self.get_all(filters=filters)
-
-            # Filter by memory types if specified
             if memory_types:
                 all_items = [item for item in all_items if item.memory_type in memory_types]
 
-            # If embeddings are enabled, use similarity search
             if self.enable_embeddings and self.llm_client:
-                # This is a simplified implementation
-                # In practice, you'd use the embedding system from MemU
-                results = []
-                for item in all_items:
-                    # Simple text similarity scoring (can be improved with actual embeddings)
-                    score = self._calculate_similarity(query, item.content)
-                    if score >= threshold:
-                        results.append(
-                            SearchResult(
-                                memory_item=item,
-                                relevance_score=score,
-                                search_metadata={"search_type": "text_similarity"},
-                            )
-                        )
+                try:
+                    query_vector = await asyncio.to_thread(self.llm_client.embed, query)
+                    if query_vector:
+                        results: list[SearchResult] = []
+                        for item in all_items:
+                            vector = await self._get_item_embedding(item)
+                            if not vector:
+                                continue
+                            score = self._cosine_similarity(query_vector, vector)
+                            if score >= threshold:
+                                results.append(
+                                    SearchResult(
+                                        memory_item=item,
+                                        relevance_score=score,
+                                        search_metadata={"search_type": "embedding_similarity"},
+                                    )
+                                )
+                        results.sort(key=lambda x: x.relevance_score, reverse=True)
+                        return results[:limit]
+                except Exception:
+                    logger.warning("Embedding search failed; falling back to text search")
 
-                # Sort by relevance score
-                results.sort(key=lambda x: x.relevance_score, reverse=True)
-                return results[:limit]
-            # Fallback to simple text search
             results = []
             for item in all_items:
-                if query.lower() in item.content.lower():
+                score = self._calculate_similarity(query, item.content)
+                if score >= threshold:
                     results.append(
                         SearchResult(
                             memory_item=item,
-                            relevance_score=0.8,  # Fixed score for text match
-                            search_metadata={"search_type": "text_match"},
+                            relevance_score=score,
+                            search_metadata={"search_type": "text_similarity"},
                         )
                     )
-
+            results.sort(key=lambda x: x.relevance_score, reverse=True)
             return results[:limit]
-
         except Exception:
             logger.exception("Error searching memory items")
             return []
+
+    async def _get_item_embedding(self, item: MemoryItem) -> list[float]:
+        """Return a cached or freshly generated embedding for one item."""
+        assert self.llm_client is not None
+        async with self._embedding_lock:
+            cached = self._embedding_cache.get(item.id)
+            if cached is not None:
+                return cached
+            vector = await asyncio.to_thread(self.llm_client.embed, item.content)
+            if vector:
+                self._embedding_cache[item.id] = vector
+            return vector
+
+    @staticmethod
+    def _cosine_similarity(left: list[float], right: list[float]) -> float:
+        """Return cosine similarity clamped to [0, 1]."""
+        if len(left) != len(right) or not left:
+            return 0.0
+        dot = sum(a * b for a, b in zip(left, right))
+        norm = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
+        if norm == 0:
+            return 0.0
+        return min(1.0, max(0.0, dot / norm))
 
     async def similarity_search(
         self,
@@ -489,26 +523,26 @@ class MemuMemoryStore:
         self, memory_id: str, memory_item: MemoryItem, memory_items: list[Any]
     ) -> None:
         """Store mapping between memory ID and MemU storage."""
-        mappings = self._load_mappings()
-
-        # Store new mapping
-        mappings[memory_id] = {
-            "content": memory_item.content,
-            "memory_type": memory_item.memory_type,
-            "user_id": memory_item.user_id,
-            "agent_id": memory_item.agent_id,
-            "session_id": memory_item.session_id,
-            "importance": memory_item.importance,
-            "context": memory_item.context,
-            "metadata": memory_item.metadata,
-            "tags": memory_item.tags,
-            "created_at": memory_item.created_at.isoformat(),
-            "updated_at": (memory_item.updated_at.isoformat() if memory_item.updated_at else None),
-            "version": memory_item.version,
-            "memory_items": memory_items,  # MemU-specific data
-        }
-
-        self._write_mappings()
+        with self._mappings_lock:
+            mappings = self._load_mappings()
+            mappings[memory_id] = {
+                "content": memory_item.content,
+                "memory_type": memory_item.memory_type,
+                "user_id": memory_item.user_id,
+                "agent_id": memory_item.agent_id,
+                "session_id": memory_item.session_id,
+                "importance": memory_item.importance,
+                "context": memory_item.context,
+                "metadata": memory_item.metadata,
+                "tags": memory_item.tags,
+                "created_at": memory_item.created_at.isoformat(),
+                "updated_at": (
+                    memory_item.updated_at.isoformat() if memory_item.updated_at else None
+                ),
+                "version": memory_item.version,
+                "memory_items": memory_items,  # MemU-specific data
+            }
+            self._write_mappings()
 
     @property
     def _mappings_file(self) -> Path:
@@ -517,35 +551,37 @@ class MemuMemoryStore:
 
     def _load_mappings(self) -> dict[str, dict[str, Any]]:
         """Return the mappings table, cached in memory after first load."""
-        if self._mappings_cache is not None:
-            return self._mappings_cache
-        mappings: dict[str, dict[str, Any]] = {}
-        try:
-            if self._mappings_file.exists():
-                with self._mappings_file.open() as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    mappings = loaded
-        except Exception:
-            logger.warning("Error loading mappings", exc_info=True)
-        self._mappings_cache = mappings
-        return mappings
+        with self._mappings_lock:
+            if self._mappings_cache is not None:
+                return self._mappings_cache
+            mappings: dict[str, dict[str, Any]] = {}
+            try:
+                if self._mappings_file.exists():
+                    with self._mappings_file.open() as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        mappings = loaded
+            except Exception:
+                logger.warning("Error loading mappings", exc_info=True)
+            self._mappings_cache = mappings
+            return mappings
 
     def _write_mappings(self) -> None:
         """Persist the mappings cache; no-op inside a batch (single flush at end)."""
-        if self._mappings_cache is None or self._batch_depth > 0:
-            return
-        try:
-            self._mappings_file.parent.mkdir(parents=True, exist_ok=True)
-            with self._mappings_file.open("w") as f:
-                json.dump(self._mappings_cache, f, indent=2)
-        except Exception:
-            logger.exception("Error saving mappings")
+        with self._mappings_lock:
+            if self._mappings_cache is None or self._batch_depth > 0:
+                return
+            self._persist_mappings_locked()
 
     def _flush_mappings(self) -> None:
         """Force-write the mappings cache even inside a batch (batch teardown)."""
-        if self._mappings_cache is None:
-            return
+        with self._mappings_lock:
+            if self._mappings_cache is None:
+                return
+            self._persist_mappings_locked()
+
+    def _persist_mappings_locked(self) -> None:
+        """Write the cached mappings to disk; caller holds ``_mappings_lock``."""
         try:
             self._mappings_file.parent.mkdir(parents=True, exist_ok=True)
             with self._mappings_file.open("w") as f:
@@ -563,12 +599,13 @@ class MemuMemoryStore:
 
     def _remove_memory_mapping(self, memory_id: str) -> bool:
         """Remove a memory mapping."""
-        mappings = self._load_mappings()
-        if memory_id in mappings:
+        with self._mappings_lock:
+            mappings = self._load_mappings()
+            if memory_id not in mappings:
+                return False
             del mappings[memory_id]
             self._write_mappings()
             return True
-        return False
 
     def _reconstruct_memory_item(
         self, memory_id: str, mapping: dict[str, Any]

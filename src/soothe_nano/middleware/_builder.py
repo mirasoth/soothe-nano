@@ -54,6 +54,7 @@ def build_soothe_middleware_stack(
     mcp_registry: Any | None = None,
     *,
     policy_profile_name: str | None = None,
+    session_id: str | None = None,
 ) -> tuple[AgentMiddleware, ...]:
     """Assemble the Soothe middleware stack in execution order.
 
@@ -70,6 +71,8 @@ def build_soothe_middleware_stack(
         mcp_registry: Optional MCP registry for MCP tool integration.
         policy_profile_name: Override for the policy profile; falls back to
             ``config.agent.protocols.policy.profile``.
+        session_id: Explicit session id for tool-result storage; required when
+            storage is enabled and no request-scoped id is available.
 
     Returns:
         Middleware instances in execution order.
@@ -185,22 +188,31 @@ def build_soothe_middleware_stack(
     if storage_config.enabled:
         from .tool_result_size import ToolResultStorageMiddleware
 
-        stack.append(
-            ToolResultStorageMiddleware(
-                workspace_root=str(
-                    config.filesystem_middleware.workspace_root
-                    if hasattr(config, "filesystem_middleware")
-                    and config.filesystem_middleware is not None
-                    and hasattr(config.filesystem_middleware, "workspace_root")
-                    and config.filesystem_middleware.workspace_root
-                    else "."
-                ),
-                persist_threshold=storage_config.persist_threshold_chars,
-                per_message_budget=storage_config.per_message_budget_chars,
-                retention_days=storage_config.retention_days,
+        fs_config = getattr(config, "filesystem_middleware", None)
+        configured_root = getattr(fs_config, "workspace_root", None)
+        workspace_root = str(configured_root).strip() if isinstance(configured_root, str) else ""
+        if not workspace_root:
+            logger.warning(
+                "[Middleware] Tool result storage disabled: "
+                "filesystem_middleware.workspace_root is not set"
             )
-        )
-        logger.info("[Middleware] Tool result disk storage enabled")
+        effective_session_id = str(session_id or "").strip()
+        if workspace_root and not effective_session_id:
+            logger.warning(
+                "[Middleware] Tool result storage enabled without an explicit session id; "
+                "falling back to a per-instance bucket"
+            )
+        if workspace_root:
+            stack.append(
+                ToolResultStorageMiddleware(
+                    workspace_root=workspace_root,
+                    session_id=effective_session_id,
+                    persist_threshold=storage_config.persist_threshold_chars,
+                    per_message_budget=storage_config.per_message_budget_chars,
+                    retention_days=storage_config.retention_days,
+                )
+            )
+            logger.info("[Middleware] Tool result disk storage enabled")
 
     # 9. Cap tool output before graph state / model context
     tool_output = mw_config.tool_output

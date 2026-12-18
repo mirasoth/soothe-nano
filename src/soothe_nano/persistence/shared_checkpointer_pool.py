@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _shared_checkpointer_pool: AsyncConnectionPool | None = None
 _checkpointer_setup_done = False
 _setup_waiter: threading.Event | None = None
+_setup_error: BaseException | None = None
 _sync_lock = threading.Lock()
 
 
@@ -129,7 +130,7 @@ class SharedCheckpointerPool:
             setup: Async callable that runs `AsyncPostgresSaver.setup()`.
         """
 
-        global _checkpointer_setup_done, _setup_waiter
+        global _checkpointer_setup_done, _setup_waiter, _setup_error
 
         if _checkpointer_setup_done:
             return
@@ -141,6 +142,7 @@ class SharedCheckpointerPool:
                 return
             if _setup_waiter is None:
                 _setup_waiter = threading.Event()
+                _setup_error = None
                 leader = True
             else:
                 waiter = _setup_waiter
@@ -148,8 +150,13 @@ class SharedCheckpointerPool:
         if not leader:
             assert waiter is not None
             completed = await asyncio.to_thread(waiter.wait, 120.0)
+            with _sync_lock:
+                error = _setup_error
             if not completed:
-                logger.warning("Timed out waiting for shared checkpointer setup")
+                msg = "Timed out waiting for shared checkpointer setup"
+                raise TimeoutError(msg)
+            if error is not None:
+                raise RuntimeError("Shared checkpointer setup failed") from error
             return
 
         lock_key = _checkpointer_setup_lock_key()
@@ -177,6 +184,10 @@ class SharedCheckpointerPool:
                 finally:
                     async with conn.cursor() as cur:
                         await cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        except BaseException as exc:
+            with _sync_lock:
+                _setup_error = exc
+            raise
         finally:
             with _sync_lock:
                 setup_event = _setup_waiter
@@ -197,11 +208,16 @@ class SharedCheckpointerPool:
     @classmethod
     async def close_shared_instance(cls) -> None:
         """Close the singleton at daemon shutdown (registry owns pool lifecycle)."""
-        global _checkpointer_setup_done, _shared_checkpointer_pool
+        global _checkpointer_setup_done, _shared_checkpointer_pool, _setup_error, _setup_waiter
 
         with _sync_lock:
+            pool_to_close = _shared_checkpointer_pool
             _shared_checkpointer_pool = None
             _checkpointer_setup_done = False
+            _setup_error = None
+            _setup_waiter = None
+
+        await PostgresPoolLifecycle.close(pool_to_close, label="checkpointer")
 
     @classmethod
     async def reset_shared_instance(cls, config: SootheConfig) -> AsyncConnectionPool | None:
@@ -217,12 +233,14 @@ class SharedCheckpointerPool:
         Returns:
             New pool instance, or None if not using PostgreSQL.
         """
-        global _checkpointer_setup_done, _shared_checkpointer_pool
+        global _checkpointer_setup_done, _shared_checkpointer_pool, _setup_error, _setup_waiter
 
         with _sync_lock:
             pool_to_close = _shared_checkpointer_pool
             _shared_checkpointer_pool = None
             _checkpointer_setup_done = False
+            _setup_error = None
+            _setup_waiter = None
 
         await PostgresPoolLifecycle.close(pool_to_close, label="checkpointer")
 

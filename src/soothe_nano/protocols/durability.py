@@ -7,6 +7,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
 
+ThreadStatus = Literal["active", "suspended", "archived"]
+
 
 class ThreadMetadata(BaseModel):
     """Metadata associated with a thread.
@@ -48,7 +50,7 @@ class ThreadInfo(BaseModel):
     """
 
     thread_id: str
-    status: Literal["active", "suspended", "archived"]
+    status: ThreadStatus
     created_at: datetime
     updated_at: datetime
     metadata: ThreadMetadata = Field(default_factory=ThreadMetadata)
@@ -78,7 +80,7 @@ class ThreadFilter(BaseModel):
         updated_before: Filter by update time upper bound.
     """
 
-    status: Literal["active", "suspended", "archived", "idle", "running", "error"] | None = None
+    status: ThreadStatus | None = None
     tags: list[str] | None = None
     labels: list[str] | None = None
     priority: Literal["low", "normal", "high"] | None = None

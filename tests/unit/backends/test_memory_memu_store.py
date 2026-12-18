@@ -102,3 +102,66 @@ async def test_delete_updates_cache_and_file(tmp_path: Path) -> None:
     data = json.loads((tmp_path / "agent_user_mappings.json").read_text())
     assert set(data.keys()) == {"keep"}
     assert store._get_memory_mapping("drop") is None
+
+
+@pytest.mark.asyncio
+async def test_add_many_returns_none_for_failed_item(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    failing = _item("bad")
+    store.memory_agent.call_function.side_effect = [
+        {"success": True, "memory_items": ["memu-ok"]},
+        {"success": False, "error": "boom"},
+    ]
+
+    ids = await store.add_many([_item("ok"), failing])
+
+    assert ids == ["ok", None]
+    data = json.loads((tmp_path / "agent_user_mappings.json").read_text())
+    assert set(data) == {"ok"}
+
+
+@pytest.mark.asyncio
+async def test_search_uses_configured_embedding_model(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    embeddings = {
+        "alpha": [1.0, 0.0],
+        "beta": [0.0, 1.0],
+    }
+    store.llm_client.embed.side_effect = lambda text: embeddings[text]
+    await store.add(MemoryItem(id="alpha", content="alpha", user_id="user-1"))
+    await store.add(MemoryItem(id="beta", content="beta", user_id="user-1"))
+    store.llm_client.embed.reset_mock()
+    store.llm_client.embed.side_effect = lambda text: embeddings[text]
+
+    results = await store.search("alpha", threshold=0.5)
+
+    assert [r.memory_item.id for r in results] == ["alpha"]
+    assert results[0].search_metadata["search_type"] == "embedding_similarity"
+    assert ("alpha",) in [call.args for call in store.llm_client.embed.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_search_falls_back_to_lexical_when_embedding_fails(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.llm_client.embed.side_effect = RuntimeError("no embedding service")
+    await store.add(MemoryItem(id="alpha", content="shared words here", user_id="user-1"))
+
+    results = await store.search("shared words", threshold=0.5)
+
+    assert [r.memory_item.id for r in results] == ["alpha"]
+    assert results[0].search_metadata["search_type"] == "text_similarity"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mutations_keep_mappings_file_valid(tmp_path: Path) -> None:
+    import asyncio
+
+    store = _store(tmp_path)
+
+    async def add(index: int) -> None:
+        await store.add(_item(f"item-{index}"))
+
+    await asyncio.gather(*(add(i) for i in range(20)))
+
+    data = json.loads((tmp_path / "agent_user_mappings.json").read_text())
+    assert set(data) == {f"item-{i}" for i in range(20)}

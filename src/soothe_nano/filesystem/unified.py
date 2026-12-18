@@ -167,8 +167,8 @@ class UnifiedFilesystem(ABC):
 
         Args:
             path: Path to read.
-            offset: Byte offset to start reading from.
-            limit: Maximum bytes to read (None for unlimited).
+            offset: 0-indexed line offset to start reading from.
+            limit: Maximum lines to read (None for all remaining lines).
             encoding: Text encoding for text files.
 
         Returns:

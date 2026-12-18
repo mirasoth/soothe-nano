@@ -174,8 +174,9 @@ class NormalizedPathBackend:
         return path.strip()
 
     def resolve_os_path(self, path: str) -> Path:
+        """Resolve a path through the same boundary checks as file tools."""
         normalized = self._normalize_path(path)
-        return self._fs.resolve_path(normalized, allow_host_absolute=True)
+        return self._fs.resolve_path(normalized)
 
     def read(self, path: str, offset: int = 0, limit: int | None = None) -> ReadResult:
         normalized = self._normalize_path(path)
@@ -517,54 +518,50 @@ class NormalizedPathBackend:
         return DeleteResult(path=normalized)
 
     def download_files(self, paths: list[str]) -> list[Any]:
+        """Download files through size-checked, workspace-boundary reads."""
         from soothe_deepagents.backends.protocol import FileDownloadResponse
+
+        from soothe_nano.filesystem.exceptions import FilesystemError, PathNotFoundError
 
         responses: list[Any] = []
         for path in paths:
             try:
-                resolved = self.resolve_os_path(path)
-                if resolved.is_dir():
-                    responses.append(
-                        FileDownloadResponse(path=path, content=None, error="is_directory")
-                    )
-                    continue
-                if not resolved.exists() or not resolved.is_file():
-                    responses.append(
-                        FileDownloadResponse(path=path, content=None, error="file_not_found")
-                    )
-                    continue
+                normalized = self._normalize_path(path)
+                content = self._fs.read_bytes_bounded(normalized)
+            except PathNotFoundError:
                 responses.append(
-                    FileDownloadResponse(path=path, content=resolved.read_bytes(), error=None)
+                    FileDownloadResponse(path=path, content=None, error="file_not_found")
                 )
             except OSError as exc:
                 responses.append(FileDownloadResponse(path=path, content=None, error=str(exc)))
+            except FilesystemError as exc:
+                responses.append(FileDownloadResponse(path=path, content=None, error=str(exc)))
+            else:
+                responses.append(FileDownloadResponse(path=path, content=content, error=None))
         return responses
 
     async def adownload_files(self, paths: list[str]) -> list[Any]:
-        import asyncio
-
         return await asyncio.to_thread(self.download_files, paths)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[Any]:
+        """Upload files through size-checked, locked atomic writes."""
         from soothe_deepagents.backends.protocol import FileUploadResponse
+
+        from soothe_nano.filesystem.exceptions import FilesystemError
 
         responses: list[Any] = []
         for path, content in files:
             try:
-                resolved = self.resolve_os_path(path)
-                if resolved.exists() and resolved.is_dir():
-                    responses.append(FileUploadResponse(path=path, error="is_directory"))
-                    continue
-                resolved.parent.mkdir(parents=True, exist_ok=True)
-                resolved.write_bytes(content)
-                responses.append(FileUploadResponse(path=path, error=None))
+                self._fs.write_bytes_atomic(self._normalize_path(path), content)
             except OSError as exc:
                 responses.append(FileUploadResponse(path=path, error=str(exc)))
+            except FilesystemError as exc:
+                responses.append(FileUploadResponse(path=path, error=str(exc)))
+            else:
+                responses.append(FileUploadResponse(path=path, error=None))
         return responses
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[Any]:
-        import asyncio
-
         return await asyncio.to_thread(self.upload_files, files)
 
     def exists(self, path: str) -> bool:

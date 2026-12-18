@@ -12,6 +12,7 @@ import functools
 import logging
 from pathlib import Path
 from typing import Literal
+from xml.sax.saxutils import quoteattr
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,8 @@ def _format_instruction_block(
     """Format one instruction file as a CDATA-wrapped XML element."""
     trunc_attr = "true" if truncated_lines else "false"
     return (
-        f'<FILE name="{label}" path="{path}" inlined="{inlined}" '
-        f'truncated_lines="{trunc_attr}">\n'
+        f"<FILE name={quoteattr(label)} path={quoteattr(str(path))} "
+        f'inlined="{inlined}" truncated_lines="{trunc_attr}">\n'
         f"<![CDATA[\n{body}\n]]>\n"
         f"</FILE>"
     )

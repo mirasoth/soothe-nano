@@ -208,11 +208,12 @@ class SQLiteVecStore:
                     SELECT id, payload, vec_distance_cosine(embedding, ?) as dist
                     FROM {table}
                     ORDER BY dist ASC
-                    LIMIT ?
                     """,
-                    (packed, limit),
+                    (packed,),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if "no such function" not in str(exc).lower():
+                    raise
                 return self._brute_force_search(conn, table, vector, limit, filters)
 
             results = []
@@ -222,7 +223,7 @@ class SQLiteVecStore:
                     continue
                 score = 1.0 - row["dist"]
                 results.append(VectorRecord(id=row["id"], payload=payload, score=score))
-            return results
+            return results[:limit]
 
         return await self._runtime.run_read(_search)
 
@@ -252,20 +253,27 @@ class SQLiteVecStore:
             vector: New embedding vector (None to leave unchanged).
             payload: New payload (None to leave unchanged).
         """
+        if vector is None and payload is None:
+            return
+        table = self._table_name()
+        sets = []
+        values: list[Any] = []
         if vector is not None:
-            payloads = [payload] if payload is not None else [{}]
-            await self.insert([vector], payloads, [record_id])
-        elif payload is not None:
-            table = self._table_name()
-            payload_json = json.dumps(payload)
+            sets.append("embedding = ?")
+            sets.append("vector_size = ?")
+            values.extend((_pack_vector(vector), len(vector)))
+        if payload is not None:
+            sets.append("payload = ?")
+            values.append(json.dumps(payload))
+        values.append(record_id)
 
-            def _update(conn: sqlite3.Connection) -> None:
-                conn.execute(
-                    f"UPDATE {table} SET payload = ? WHERE id = ?",
-                    (payload_json, record_id),
-                )
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                f"UPDATE {table} SET {', '.join(sets)} WHERE id = ?",
+                values,
+            )
 
-            await self._runtime.run_write(_update)
+        await self._runtime.run_write(_update)
 
     async def get(self, record_id: str) -> VectorRecord | None:
         """Retrieve a single record by ID.
@@ -305,15 +313,9 @@ class SQLiteVecStore:
             Matching records.
         """
         table = self._table_name()
-        limit_clause = f" LIMIT {limit}" if limit else ""
 
         def _list(conn: sqlite3.Connection) -> list[VectorRecord]:
-            try:
-                rows = conn.execute(
-                    f"SELECT id, payload FROM {table}{limit_clause}",
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
+            rows = conn.execute(f"SELECT id, payload FROM {table}").fetchall()
 
             results = []
             for row in rows:
@@ -321,7 +323,7 @@ class SQLiteVecStore:
                 if filters and not self._match_filters(payload, filters):
                     continue
                 results.append(VectorRecord(id=row["id"], payload=payload))
-            return results
+            return results[:limit] if limit else results
 
         return await self._runtime.run_read(_list)
 

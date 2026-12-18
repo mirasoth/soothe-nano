@@ -40,3 +40,6 @@ env/
 # Legacy tool backups; current default is .soothe/backups/
 .backups/
 uv.lock
+.omcr/
+conversation_history/
+output/

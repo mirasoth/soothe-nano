@@ -97,7 +97,7 @@ Capture screenshots at key navigation points for debugging.
             headless=headless,
             max_steps=max_steps,
             use_vision=use_vision,
-            config=browser_config,
+            config=browser_cfg,
             soothe_config=config,
         )
 

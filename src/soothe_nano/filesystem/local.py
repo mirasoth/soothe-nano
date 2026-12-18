@@ -96,15 +96,11 @@ class LocalFilesystem(UnifiedFilesystem):
             backup_dir=backup_dir,
         )
 
-    def _resolve_path(self, path: str, *, allow_host_absolute: bool = False) -> Path:
+    def _resolve_path(self, path: str) -> Path:
         """Resolve path within workspace.
 
         Args:
             path: Input path.
-            allow_host_absolute: When `True`, host-root absolutes outside the
-                workspace (for example `/Users/...`) resolve to the real path
-                instead of being remapped into the sandbox. Used by read-only
-                operations (`grep`, `read`).
 
         Returns:
             Resolved Path object.
@@ -136,8 +132,6 @@ class LocalFilesystem(UnifiedFilesystem):
                             workspace=str(self.workspace),
                         )
                     return virtual
-                if allow_host_absolute:
-                    return resolved
                 raise PathTraversalError(
                     path=path,
                     attempted_path=str(resolved),
@@ -231,6 +225,49 @@ class LocalFilesystem(UnifiedFilesystem):
                     path=path,
                 )
 
+    def read_bytes_bounded(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        """Read file bytes within the configured and optional transfer caps."""
+        resolved = self._resolve_path(path)
+        if not resolved.exists():
+            raise PathNotFoundError(f"File not found: {path}", path=path)
+        if not resolved.is_file():
+            raise FilesystemError(f"Not a file: {path}", path=path)
+        size = resolved.stat().st_size
+        cap = (
+            self.max_file_size_bytes
+            if max_bytes is None
+            else min(self.max_file_size_bytes, max_bytes)
+        )
+        if size > cap:
+            raise FilesystemError(
+                f"File too large: {size} bytes (max: {cap})",
+                path=path,
+            )
+        with self._backend.edit_locks.acquire_sync(resolved):
+            with open(resolved, "rb") as handle:
+                return handle.read(cap + 1)
+
+    def write_bytes_atomic(
+        self, path: str, content: bytes, *, max_bytes: int | None = None
+    ) -> None:
+        """Write bytes under the edit lock with an atomic replace."""
+        cap = (
+            self.max_file_size_bytes
+            if max_bytes is None
+            else min(self.max_file_size_bytes, max_bytes)
+        )
+        if len(content) > cap:
+            raise FilesystemError(
+                f"File too large: {len(content)} bytes (max: {cap})",
+                path=path,
+            )
+        resolved = self._resolve_path(path)
+        if resolved.exists() and resolved.is_dir():
+            raise FilesystemError(f"Not a file: {path}", path=path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        with self._backend.edit_locks.acquire_sync(resolved):
+            self._write_atomic(resolved, content)
+
     def _backend_path(self, path: str, resolved: Path) -> str:
         """Path form expected by `FilesystemBackend` for this mode."""
         return path if self.virtual_mode else str(resolved)
@@ -250,9 +287,9 @@ class LocalFilesystem(UnifiedFilesystem):
     # Path Operations
     # =======================================================================
 
-    def resolve_path(self, path: str, *, allow_host_absolute: bool = False) -> Path:
+    def resolve_path(self, path: str) -> Path:
         """Resolve path relative to workspace."""
-        return self._resolve_path(path, allow_host_absolute=allow_host_absolute)
+        return self._resolve_path(path)
 
     def exists(self, path: str) -> bool:
         """Check if path exists."""
@@ -290,50 +327,25 @@ class LocalFilesystem(UnifiedFilesystem):
         limit: int | None = None,
         encoding: str = "utf-8",
     ) -> ReadResult:
-        """Read file contents."""
-        resolved = self._resolve_path(path, allow_host_absolute=True)
+        """Read a 0-indexed line window from a file."""
+        resolved = self._resolve_path(path)
 
         if not resolved.exists():
             raise PathNotFoundError(f"File not found: {path}", path=path)
         if not resolved.is_file():
             raise NotAFileError(f"Not a file: {path}", path=path)
 
-        # Check file size
-        file_size = resolved.stat().st_size
-        if file_size > self.max_file_size_bytes:
-            raise FilesystemError(
-                f"File too large: {file_size} bytes (max: {self.max_file_size_bytes})",
-                path=path,
-            )
+        self._check_file_size(resolved, path)
 
-        # Read content
         try:
             with open(resolved, "rb") as f:
-                if offset:
-                    f.seek(offset)
-                content_bytes = f.read(limit) if limit else f.read()
+                content_bytes = f.read()
         except PermissionError as e:
             raise PermissionDeniedError(f"Permission denied: {path}", path=path) from e
         except OSError as e:
             raise FilesystemError(f"Read error: {e}", path=path) from e
 
-        # Try to decode as text
-        is_binary = False
-        try:
-            content = content_bytes.decode(encoding)
-        except UnicodeDecodeError:
-            # Binary file - encode as base64
-            import base64
-
-            content = base64.b64encode(content_bytes).decode("ascii")
-            is_binary = True
-
-        return ReadResult(
-            file_data=FileData(
-                content=content,
-                encoding="base64" if is_binary else encoding,
-            )
-        )
+        return self._line_window_result(content_bytes, path, offset, limit, encoding)
 
     async def aread(
         self,
@@ -343,49 +355,57 @@ class LocalFilesystem(UnifiedFilesystem):
         limit: int | None = None,
         encoding: str = "utf-8",
     ) -> ReadResult:
-        """Async read file contents using aiofiles."""
-        resolved = self._resolve_path(path, allow_host_absolute=True)
+        """Async read of a 0-indexed line window using aiofiles."""
+        resolved = self._resolve_path(path)
 
         if not resolved.exists():
             raise PathNotFoundError(f"File not found: {path}", path=path)
         if not resolved.is_file():
             raise NotAFileError(f"Not a file: {path}", path=path)
 
-        # Check file size
-        file_size = resolved.stat().st_size
-        if file_size > self.max_file_size_bytes:
-            raise FilesystemError(
-                f"File too large: {file_size} bytes (max: {self.max_file_size_bytes})",
-                path=path,
-            )
+        self._check_file_size(resolved, path)
 
-        # Async read content
         try:
             async with aiofiles.open(resolved, "rb") as f:
-                if offset:
-                    await f.seek(offset)
-                content_bytes = await f.read(limit) if limit else await f.read()
+                content_bytes = await f.read()
         except PermissionError as e:
             raise PermissionDeniedError(f"Permission denied: {path}", path=path) from e
         except OSError as e:
             raise FilesystemError(f"Read error: {e}", path=path) from e
 
-        # Try to decode as text
+        return self._line_window_result(content_bytes, path, offset, limit, encoding)
+
+    def _line_window_result(
+        self,
+        content_bytes: bytes,
+        path: str,
+        offset: int,
+        limit: int | None,
+        encoding: str,
+    ) -> ReadResult:
+        """Decode bytes and select a line window for the unified read contract."""
         is_binary = False
         try:
             content = content_bytes.decode(encoding)
         except UnicodeDecodeError:
-            # Binary file - encode as base64
             import base64
 
             content = base64.b64encode(content_bytes).decode("ascii")
             is_binary = True
 
-        return ReadResult(
-            file_data=FileData(
-                content=content,
-                encoding="base64" if is_binary else encoding,
+        if is_binary:
+            return ReadResult(file_data=FileData(content=content, encoding="base64"))
+
+        lines = content.splitlines(keepends=True)
+        start_idx = max(offset, 0)
+        if start_idx >= len(lines):
+            raise FilesystemError(
+                f"Line offset {offset} exceeds file length ({len(lines)} lines)",
+                path=path,
             )
+        end_idx = min(start_idx + (limit or len(lines)), len(lines))
+        return ReadResult(
+            file_data=FileData(content="".join(lines[start_idx:end_idx]), encoding=encoding)
         )
 
     # =======================================================================
@@ -714,7 +734,7 @@ class LocalFilesystem(UnifiedFilesystem):
         backup: bool = True,
     ) -> EditResult:
         """Async insert content at specific line number."""
-        return self.insert_lines(path, line, content, backup=backup)
+        return await self.aedit_lines(path, line, line - 1, content, backup=backup)
 
     def delete_lines(
         self,
@@ -737,7 +757,7 @@ class LocalFilesystem(UnifiedFilesystem):
         backup: bool = True,
     ) -> EditResult:
         """Async delete specific line range from file."""
-        return self.delete_lines(path, start_line, end_line, backup=backup)
+        return await self.aedit_lines(path, start_line, end_line, "", backup=backup)
 
     async def aedit_batched(
         self,
@@ -1267,25 +1287,14 @@ class LocalFilesystem(UnifiedFilesystem):
         Returns:
             GrepResult, or simplified list[str] / str for files_with_matches / count modes.
         """
-        resolved = self._resolve_path(path, allow_host_absolute=True)
+        resolved = self._resolve_path(path)
 
         if not resolved.is_dir() and not resolved.is_file():
             return GrepResult(matches=[])
 
-        if self._is_within_workspace(resolved):
-            use_backend = self._backend
-            backend_path = path if self.virtual_mode else str(resolved)
-            normalize_virtual = self.virtual_mode
-        else:
-            # Host-absolute paths outside the workspace (e.g. log files).
-            search_root = resolved.parent if resolved.is_file() else resolved
-            use_backend = FilesystemBackend(
-                root_dir=search_root,
-                virtual_mode=False,
-                max_file_size_mb=self.max_file_size_mb,
-            )
-            backend_path = str(resolved)
-            normalize_virtual = False
+        use_backend = self._backend
+        backend_path = path if self.virtual_mode else str(resolved)
+        normalize_virtual = self.virtual_mode
 
         da = use_backend.grep(pattern, path=backend_path, glob=glob)
         matches: list[dict[str, object]] = []

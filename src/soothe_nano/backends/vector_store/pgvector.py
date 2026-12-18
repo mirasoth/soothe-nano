@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -11,12 +12,23 @@ from soothe_nano.protocols.vector_store import VectorRecord
 
 logger = logging.getLogger(__name__)
 
+_DISTANCE_OPERATORS = {"cosine": "<=>", "l2": "<->", "ip": "<#>"}
+_FILTER_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
 
 def _row_get(row: Any, *, name: str, index: int) -> Any:
     """Read a column from psycopg rows (tuple or `dict_row`)."""
     if isinstance(row, Mapping):
         return row[name]
     return row[index]
+
+
+def _validated_filter_key(key: Any) -> str:
+    """Return a filter key safe for SQL interpolation."""
+    if not isinstance(key, str) or not _FILTER_KEY_RE.fullmatch(key):
+        msg = f"Invalid payload filter key: {key!r}"
+        raise ValueError(msg)
+    return key
 
 
 class PGVectorStore:
@@ -64,6 +76,7 @@ class PGVectorStore:
         self._pool_size = pool_size
         self._index_type = index_type
         self._vector_size = vector_size
+        self._distance = "cosine"
         self._pool: Any = shared_pool
         self._pool_timing = pool_timing
         self._owns_pool = shared_pool is None
@@ -129,6 +142,7 @@ class PGVectorStore:
         """
         actual_vector_size = vector_size if vector_size is not None else self._vector_size
         self._vector_size = actual_vector_size
+        self._distance = distance if distance in _DISTANCE_OPERATORS else "cosine"
 
         existing_dim = await self._table_vector_dimension()
         if existing_dim is not None and existing_dim != actual_vector_size:
@@ -249,16 +263,23 @@ class PGVectorStore:
             for k, v in filters.items():
                 # Pass raw value, not JSON-serialized
                 params.append(str(v))
-                conditions.append(f"payload->>'{k}' = %s")
+                conditions.append(f"payload->>'{_validated_filter_key(k)}' = %s")
             where_clause = "WHERE " + " AND ".join(conditions)
+
+        operator = _DISTANCE_OPERATORS[self._distance]
+        score_expr = (
+            f"- (embedding {operator} %s)"
+            if self._distance == "ip"
+            else f"1 - (embedding {operator} %s)"
+        )
 
         async with pool.connection() as conn:
             # Build the query with proper parameter ordering
             # Collection name is controlled internally, not from user input
             sql = (
-                f"SELECT id, payload, 1 - (embedding <=> %s) as score "
+                f"SELECT id, payload, {score_expr} as score "
                 f"FROM {self._collection} {where_clause} "
-                f"ORDER BY embedding <=> %s LIMIT %s"
+                f"ORDER BY embedding {operator} %s LIMIT %s"
             )
 
             # Parameters: vector for score, filter params, vector for ordering, limit
@@ -371,7 +392,7 @@ class PGVectorStore:
             conditions = []
             for k, v in filters.items():
                 params.append(json.dumps(v))
-                conditions.append(f"payload->>'{k}' = %s")
+                conditions.append(f"payload->>'{_validated_filter_key(k)}' = %s")
             where_clause = "WHERE " + " AND ".join(conditions)
 
         limit_clause = f" LIMIT {limit}" if limit else ""

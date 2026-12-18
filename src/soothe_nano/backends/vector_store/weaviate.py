@@ -154,7 +154,7 @@ class WeaviateVectorStore:
             query: Unused text query (reserved for future hybrid search).
             vector: Query embedding vector.
             limit: Maximum number of results.
-            filters: Optional payload filters (only single-condition filters are applied).
+            filters: Optional payload filters (all conditions must match).
 
         Returns:
             Matching records ordered by similarity.
@@ -177,6 +177,8 @@ class WeaviateVectorStore:
                 )
             if len(conditions) == 1:
                 weaviate_filters = conditions[0]
+            elif conditions:
+                weaviate_filters = Filter.all_of(conditions)
 
         result = await collection.query.near_vector(
             near_vector=vector,

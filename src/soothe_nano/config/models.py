@@ -378,13 +378,12 @@ class MCPAuthHeaders(BaseModel):
 class MCPServerConfig(BaseModel):
     """Configuration for a single MCP server.
 
-    Supports four transports via MCPTransport enum. Connection specs mirror
-    the internal `mcp_client` module (stdio, sse, streamable_http; websocket
-    is config-accepted but has no mcp 2.x client).
+    Connection specs mirror the internal `mcp_client` module (stdio, sse,
+    streamable_http). Websocket is rejected at validation (removed in mcp 2.x).
 
     Args:
         name: Required unique server identifier.
-        transport: Transport type (stdio, sse, streamable_http, websocket).
+        transport: Transport type (stdio, sse, streamable_http).
         command: Subprocess command for stdio transport.
         args: Command arguments for stdio transport.
         env: Environment variables for stdio (supports ${ENV_VAR} interpolation).
@@ -417,6 +416,9 @@ class MCPServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> MCPServerConfig:
+        if self.transport == MCPTransport.WEBSOCKET:
+            msg = f"Server '{self.name}': websocket transport is not supported by mcp 2.x"
+            raise ValueError(msg)
         if self.transport == MCPTransport.STDIO:
             if not self.command:
                 raise ValueError(f"Server '{self.name}': stdio requires 'command'")

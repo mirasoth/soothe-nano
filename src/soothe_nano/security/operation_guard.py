@@ -353,6 +353,24 @@ _SENSITIVE_SYSTEM_PATH_PATTERNS: tuple[str, ...] = (
     "/private/etc/**",
 )
 
+# Host-root prefixes that virtual resolution treats as real host paths. Checked
+# after the workspace boundary so workspace-local temp roots (e.g. pytest's
+# /private/var/... fixtures) keep their more specific boundary verdict.
+_HOST_ROOT_SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
+    "/Applications/**",
+    "/cores/**",
+    "/dev/**",
+    "/home/**",
+    "/opt/**",
+    "/private/**",
+    "/proc/**",
+    "/root/**",
+    "/sys/**",
+    "/Users/**",
+    "/var/**",
+    "/Volumes/**",
+)
+
 # Filesystem rule severities per operation kind: (read, write). Operator-
 # configured matches (denied_path / allowed_path_miss / denied_filetype)
 # stay critical; boundary and component rules are operation-kind aware
@@ -515,12 +533,23 @@ class WorkspaceToolOperationSecurity(OperationSecurityProtocol):
             try:
                 resolved_path.relative_to(workspace_root)
             except ValueError:
+                host_root_hit = any(
+                    self._path_matches_pattern(resolved_path, pattern)
+                    for pattern in _HOST_ROOT_SENSITIVE_PATH_PATTERNS
+                ) and not any(
+                    self._path_matches_pattern(workspace_root, pattern)
+                    for pattern in _HOST_ROOT_SENSITIVE_PATH_PATTERNS
+                )
                 if not security.allow_paths_outside_workspace:
                     return _fs_decision(
-                        "filesystem.workspace_boundary",
-                        f"Path '{file_path}' is outside workspace",
+                        "filesystem.sensitive_system_path"
+                        if host_root_hit
+                        else "filesystem.workspace_boundary",
+                        f"Path '{file_path}' matches sensitive host-root pattern"
+                        if host_root_hit
+                        else f"Path '{file_path}' is outside workspace",
                     )
-                if security.require_approval_for_outside_paths:
+                if security.require_approval_for_outside_paths and not host_root_hit:
                     return OperationSecurityDecision(
                         verdict="need_approval",
                         reason=f"Path '{file_path}' is outside workspace and requires approval",
@@ -545,12 +574,13 @@ class WorkspaceToolOperationSecurity(OperationSecurityProtocol):
         self,
         context: OperationSecurityContext,
         command: str,
+        whitelist_patterns: tuple[str, ...] = (),
     ) -> OperationSecurityDecision:
         command_text = command.strip()
         if not command_text:
             return OperationSecurityDecision(verdict="allow", reason="No command provided")
 
-        for pattern in tuple(getattr(self, "_command_whitelist_patterns", ())):
+        for pattern in whitelist_patterns:
             if re.search(pattern, command_text, re.IGNORECASE):
                 return OperationSecurityDecision(
                     verdict="allow",
@@ -644,15 +674,15 @@ class WorkspaceToolOperationSecurity(OperationSecurityProtocol):
     def evaluate(
         self, request: OperationSecurityRequest, context: OperationSecurityContext
     ) -> OperationSecurityDecision:
-        self._command_whitelist_patterns = tuple(
-            getattr(context.security_config, "whitelist_commands_bypass", []) or []
-        )
         if request.operation_kind in {"filesystem_read", "filesystem_write"}:
             if request.target_path:
                 return self._check_filesystem(context, request.target_path, request.operation_kind)
             return OperationSecurityDecision(verdict="allow", reason="No filesystem path provided")
         if request.operation_kind == "shell_execute" and request.command:
-            return self._check_command(context, request.command)
+            whitelist = tuple(
+                getattr(context.security_config, "whitelist_commands_bypass", []) or []
+            )
+            return self._check_command(context, request.command, whitelist)
         return OperationSecurityDecision(
             verdict="allow", reason="No operation security rule matched"
         )

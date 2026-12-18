@@ -33,27 +33,27 @@ class MemUMemory(MemoryProtocol):
         chat_model = config.create_chat_model(config.agent.protocols.memory.llm_chat_role)
         embedding_model = config.create_embedding_model()
 
-        llm_adapter = LangChainLLMAdapter(
+        self._llm_adapter = LangChainLLMAdapter(
             chat_model=chat_model,
             embedding_model=embedding_model,
         )
 
         # Resolve memory directory
-        memory_dir = Path(config.agent.protocols.memory.persist_dir or str(SOOTHE_HOME / "memory"))
-        memory_dir = memory_dir.expanduser()
+        self._memory_dir = Path(
+            config.agent.protocols.memory.persist_dir or str(SOOTHE_HOME / "memory")
+        ).expanduser()
+        self._agent_id = config.agent.name
 
-        # Create MemuMemoryStore
-        self._store = MemuMemoryStore(
-            memory_dir=str(memory_dir),
-            agent_id=config.agent.name,  # Use assistant name as agent identifier
-            user_id="default_user",  # Will be overridden per-request
-            llm_client=llm_adapter,
+        logger.info("MemU memory backend initialized at %s", self._memory_dir)
+
+    def _store_for(self, user_id: str | None) -> MemuMemoryStore:
+        """Return a store bound to one (agent, user) scope."""
+        return MemuMemoryStore(
+            memory_dir=str(self._memory_dir),
+            agent_id=self._agent_id,
+            user_id=user_id or "default_user",
+            llm_client=self._llm_adapter,
             enable_embeddings=True,
-        )
-
-        logger.info(
-            "MemU memory backend initialized at %s",
-            memory_dir,
         )
 
     async def remember(self, item: SootheMemoryItem) -> str:
@@ -65,9 +65,6 @@ class MemUMemory(MemoryProtocol):
         Returns:
             The item's unique ID.
         """
-        # Update user_id for scoping
-        self._store.user_id = item.source_thread or "default_user"
-
         # Convert to internal MemoryItem format
         from soothe_nano.backends.memory.memu.models import MemoryItem as MemuMemoryItem
 
@@ -81,7 +78,7 @@ class MemUMemory(MemoryProtocol):
             created_at=item.created_at,
         )
 
-        return await self._store.add(memu_item)
+        return await self._store_for(item.source_thread).add(memu_item)
 
     async def recall(self, query: str, limit: int = 5) -> list[SootheMemoryItem]:
         """Retrieve items by semantic relevance.
@@ -93,7 +90,7 @@ class MemUMemory(MemoryProtocol):
         Returns:
             Matching items ordered by relevance.
         """
-        results = await self._store.search(query=query, limit=limit)
+        results = await self._store_for(None).search(query=query, limit=limit)
 
         soothe_items = []
         for result in results:
@@ -124,7 +121,7 @@ class MemUMemory(MemoryProtocol):
 
         # Use get_all with tag filter
         filter_obj = MemoryFilter(tags=tags)
-        items = await self._store.get_all(filters=filter_obj, limit=limit)
+        items = await self._store_for(None).get_all(filters=filter_obj, limit=limit)
 
         # Convert and sort by importance
         soothe_items = []
@@ -153,7 +150,7 @@ class MemUMemory(MemoryProtocol):
         Returns:
             True if the item was found and removed.
         """
-        return await self._store.delete(item_id)
+        return await self._store_for(None).delete(item_id)
 
     async def update(self, item_id: str, content: str) -> None:
         """Update an existing memory item's content.
@@ -165,7 +162,7 @@ class MemUMemory(MemoryProtocol):
         Raises:
             KeyError: If no item with the given ID exists.
         """
-        success = await self._store.update(
+        success = await self._store_for(None).update(
             item_id,
             updates={"content": content},
         )

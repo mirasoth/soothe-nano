@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 if TYPE_CHECKING:
@@ -31,6 +33,7 @@ from soothe_nano.subagents.browser_use.events import (
 )
 from soothe_nano.utils.browser_cdp import cleanup_stale_chrome
 from soothe_nano.utils.formatting import format_cli_error
+from soothe_nano.utils.output_capture import OutputCapture
 from soothe_nano.utils.runtime import (
     cleanup_browser_temp_files,
     get_browser_runtime_dir,
@@ -356,19 +359,11 @@ def _suppress_external_browser_loggers() -> None:
     ext_logger.propagate = False
 
 
-class _SuppressOutput:
-    """Simple context manager to suppress stdout during browser operations."""
-
-    def __enter__(self) -> _SuppressOutput:
-        self._original_stdout = os.dup(1)
-        self._devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(self._devnull, 1)
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        os.dup2(self._original_stdout, 1)
-        os.close(self._devnull)
-        os.close(self._original_stdout)
+@contextmanager
+def _suppress_output() -> Iterator[None]:
+    """Suppress library output using context-local streams (no global fd changes)."""
+    with OutputCapture("browser_use", suppress=True, emit_progress=False):
+        yield
 
 
 def _build_browser_use_graph(
@@ -427,14 +422,13 @@ def _build_browser_use_graph(
         os.environ["BROWSER_USE_CONFIG_DIR"] = browser_runtime_dir
 
         _suppress_external_browser_loggers()
-        output_suppressor = _SuppressOutput()
 
         run_t0 = time.perf_counter()
         result = _NO_EXTRACTED_CONTENT
         run_success = True
 
         try:
-            with output_suppressor:
+            with _suppress_output():
                 from browser_use import Agent as BrowserAgent
                 from browser_use import Browser
 

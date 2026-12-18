@@ -43,7 +43,10 @@ class ComputerUseSubagentConfig(BaseModel):
         default=0.0,
         ge=0.0,
         le=30.0,
-        description="Seconds between automatic screenshots (0 = disabled).",
+        description=(
+            "Minimum seconds between automatic screenshots when the model has "
+            "not captured one (0 = disabled)."
+        ),
     )
     screenshot_quality: int = Field(
         default=85, ge=1, le=100, description="Screenshot JPEG quality."

@@ -290,8 +290,8 @@ Key rules:
     def format_complex_core(system_prompt: str | None, assistant_name: str) -> str:
         """Format the complex-tier behavioral core (includes tool guide for builtin default)."""
         if SystemTemplates.uses_builtin(system_prompt):
-            return SystemTemplates.DEFAULT_SYSTEM_PROMPT.format(assistant_name=assistant_name)
-        return system_prompt.format(assistant_name=assistant_name)
+            return SystemTemplates.DEFAULT_SYSTEM_PROMPT.replace("{assistant_name}", assistant_name)
+        return system_prompt or ""
 
 
 __all__ = ["SystemTemplates"]

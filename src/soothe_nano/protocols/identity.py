@@ -241,9 +241,9 @@ class IdentityProtocol(Protocol):
             expiry_days: Optional expiry days (None = never).
 
         Returns:
-            AKSKPair with plaintext secret_key (one-time only!).
-
-        Warning: Save secret_key securely - it cannot be retrieved later.
+            AKSKPair holding only the secret_key_hash; the plaintext secret
+            is delivered once by the concrete provider and is not recoverable
+            from this model.
         """
         ...
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -33,6 +34,7 @@ class BasePersistStoreDurability:
         """
         self._store = persist_store
         self._thread_index_key = "thread_index"
+        self._thread_index_lock = asyncio.Lock()
 
     async def create_thread(
         self,
@@ -209,15 +211,16 @@ class BasePersistStoreDurability:
             thread_id: Thread ID to add/remove from index.
             action: "add" or "remove".
         """
-        index_data = await self._store.load(self._thread_index_key)
-        thread_ids: set[str] = set(index_data) if isinstance(index_data, list) else set()
+        async with self._thread_index_lock:
+            index_data = await self._store.load(self._thread_index_key)
+            thread_ids: set[str] = set(index_data) if isinstance(index_data, list) else set()
 
-        if action == "add":
-            thread_ids.add(thread_id)
-        elif action == "remove":
-            thread_ids.discard(thread_id)
+            if action == "add":
+                thread_ids.add(thread_id)
+            elif action == "remove":
+                thread_ids.discard(thread_id)
 
-        await self._store.save(self._thread_index_key, list(thread_ids))
+            await self._store.save(self._thread_index_key, list(thread_ids))
 
     async def _find_threads_by_prefix(self, prefix: str) -> list[ThreadInfo]:
         """Find threads whose IDs start with the given prefix.

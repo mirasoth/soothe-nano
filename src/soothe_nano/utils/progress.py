@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import threading
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +20,9 @@ _wire_bridge: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = 
 
 # Per-event-loop fallback for cases where ContextVar propagation is lost across
 # tasks/callback boundaries while still running on the same loop.
-_loop_wire_bridge: dict[int, Callable[[dict[str, Any]], None]] = {}
+_loop_wire_bridge: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, Callable[[dict[str, Any]], None]
+] = weakref.WeakKeyDictionary()
 _loop_wire_bridge_lock = threading.Lock()
 
 # Constants for formatting
@@ -30,43 +34,38 @@ def set_wire_bridge(callback: Callable[[dict[str, Any]], None] | None) -> contex
     token = _wire_bridge.set(callback)
     if callback is not None:
         try:
-            import asyncio
-
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
         if loop is not None:
             with _loop_wire_bridge_lock:
-                _loop_wire_bridge[id(loop)] = callback
+                _loop_wire_bridge[loop] = callback
     return token
 
 
 def reset_wire_bridge(token: contextvars.Token) -> None:
     """Restore the previous wire bridge callback."""
     try:
-        import asyncio
-
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
 
     previous_callback = _wire_bridge.get()
-    loop_id = id(loop) if loop is not None else None
-    if loop_id is not None and previous_callback is not None:
+    if loop is not None and previous_callback is not None:
         with _loop_wire_bridge_lock:
-            if _loop_wire_bridge.get(loop_id) is previous_callback:
-                _loop_wire_bridge.pop(loop_id, None)
+            if _loop_wire_bridge.get(loop) is previous_callback:
+                _loop_wire_bridge.pop(loop, None)
 
     _wire_bridge.reset(token)
 
     # Nested set/reset support: re-install the now-current callback if present.
-    if loop_id is not None:
+    if loop is not None:
         current_callback = _wire_bridge.get()
         with _loop_wire_bridge_lock:
             if current_callback is None:
-                _loop_wire_bridge.pop(loop_id, None)
+                _loop_wire_bridge.pop(loop, None)
             else:
-                _loop_wire_bridge[loop_id] = current_callback
+                _loop_wire_bridge[loop] = current_callback
 
 
 def get_wire_bridge() -> Callable[[dict[str, Any]], None] | None:
@@ -76,14 +75,12 @@ def get_wire_bridge() -> Callable[[dict[str, Any]], None] | None:
         return callback
 
     try:
-        import asyncio
-
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return None
 
     with _loop_wire_bridge_lock:
-        return _loop_wire_bridge.get(id(loop))
+        return _loop_wire_bridge.get(loop)
 
 
 def _format_event_compact(event: dict[str, Any]) -> str:
@@ -175,5 +172,5 @@ def emit_progress(event: dict[str, Any], logger: logging.Logger) -> None:
         writer = get_stream_writer()
         if writer:
             writer(event)
-    except (ImportError, RuntimeError, KeyError):
-        pass
+    except Exception:
+        logger.debug("LangGraph stream writer failed", exc_info=True)

@@ -62,7 +62,10 @@ class SqliteStoreRuntime:
             self._connect_target = str(self.db_path)
             self._connect_uri = False
         self._config = config or SqliteRuntimeConfig()
-        self._configure_connection = configure_connection
+        self._configured_hooks: list[Callable[[sqlite3.Connection], None]] = (
+            [configure_connection] if configure_connection is not None else []
+        )
+        self._configure_connection_lock = threading.Lock()
         self._writer_conn: sqlite3.Connection | None = None
         self._reader_pool: list[sqlite3.Connection] = []
         self._writer_lock = threading.Lock()
@@ -75,6 +78,23 @@ class SqliteStoreRuntime:
         if self._closed:
             msg = f"SqliteStoreRuntime is closed: {self.db_path}"
             raise RuntimeError(msg)
+
+    def add_configure_connection(self, hook: Callable[[sqlite3.Connection], None] | None) -> None:
+        """Register a connection hook and apply it to every open connection."""
+        if hook is None:
+            return
+        with self._configure_connection_lock:
+            if any(h is hook for h in self._configured_hooks):
+                return
+            self._configured_hooks.append(hook)
+            conns: list[sqlite3.Connection] = []
+            with self._init_lock:
+                if self._writer_conn is not None:
+                    conns.append(self._writer_conn)
+            with self._pool_lock:
+                conns.extend(self._reader_pool)
+        for conn in conns:
+            hook(conn)
 
     def _open_connection(self) -> sqlite3.Connection:
         if not self._is_memory:
@@ -89,8 +109,10 @@ class SqliteStoreRuntime:
         conn.isolation_level = None
         _apply_connection_pragmas(conn, busy_timeout_ms=self._config.busy_timeout_ms)
         conn.row_factory = sqlite3.Row
-        if self._configure_connection is not None:
-            self._configure_connection(conn)
+        with self._configure_connection_lock:
+            hooks = list(self._configured_hooks)
+        for hook in hooks:
+            hook(conn)
         return conn
 
     def _ensure_writer(self) -> sqlite3.Connection:
@@ -228,8 +250,8 @@ class SqliteRuntimeRegistry:
         """Return Runtime for ``db_path``, incrementing the refcount.
 
         ``:memory:`` always returns a fresh unshared Runtime (not registered).
-        ``configure_connection`` is applied only when creating a new Runtime
-        (e.g. loading sqlite-vec on vector store connections).
+        ``configure_connection`` is applied to all connections of the returned
+        Runtime, including reused ones (e.g. loading sqlite-vec).
         """
         if _is_memory_db_path(db_path):
             cfg = config or cls._default_config or SqliteRuntimeConfig()
@@ -252,6 +274,7 @@ class SqliteRuntimeRegistry:
                 cls._runtimes[path] = runtime
                 cls._refcounts[path] = 0
             cls._refcounts[path] += 1
+            runtime.add_configure_connection(configure_connection)
             return runtime
 
     @classmethod

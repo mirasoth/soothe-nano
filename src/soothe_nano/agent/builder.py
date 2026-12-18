@@ -91,6 +91,7 @@ class AgentBuilder:
         mcp_registry: Any | None = None,
         core_agent_kind: str | None = None,
         interaction_mode: InteractionMode | None = None,
+        session_id: str | None = None,
     ) -> SootheNanoAgent:
         from soothe_deepagents import create_deep_agent
 
@@ -233,6 +234,7 @@ class AgentBuilder:
             resolved_policy,
             mcp_registry=registry,
             policy_profile_name=policy_profile,
+            session_id=session_id,
         )
         if all_tools:
             from soothe_nano.middleware.mcp_activation import MCPActivationMiddleware
@@ -819,6 +821,7 @@ def create_nano_agent(
     policy: PolicyProtocol | None = None,
     core_agent_kind: str | None = None,
     interaction_mode: InteractionMode | None = None,
+    session_id: str | None = None,
 ) -> SootheNanoAgent:
     return AgentBuilder(config).build(
         model=model,
@@ -834,4 +837,5 @@ def create_nano_agent(
         policy=policy,
         core_agent_kind=core_agent_kind,
         interaction_mode=interaction_mode,
+        session_id=session_id,
     )

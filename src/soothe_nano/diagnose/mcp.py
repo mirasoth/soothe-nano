@@ -50,7 +50,6 @@ def _check_mcp_configs(config: Any | None) -> CheckResult:
         elif tval in {
             MCPTransport.SSE.value,
             MCPTransport.STREAMABLE_HTTP.value,
-            MCPTransport.WEBSOCKET.value,
         }:
             if not getattr(server, "url", None):
                 invalid.append(f"'{server.name}' missing url for {tval} transport")

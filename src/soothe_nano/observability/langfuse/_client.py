@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from soothe_nano.observability.langfuse._types import SootheConfigLike
@@ -17,6 +17,7 @@ _ENV_REF = re.compile(r"^\$\{(\w+)\}$")
 _ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
 _INIT_LOCK = threading.Lock()
 _CLIENT_INITIALIZED_FOR_PUBLIC_KEY: set[str] = set()
+_CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY: set[str] = set()
 _LANGFUSE_EXECUTOR: ThreadPoolExecutor | None = None
 
 
@@ -83,26 +84,50 @@ def ensure_langfuse_client(soothe_config: SootheConfigLike) -> None:
     if not pub or not sec:
         return
     with _INIT_LOCK:
-        if pub in _CLIENT_INITIALIZED_FOR_PUBLIC_KEY:
+        if (
+            pub in _CLIENT_INITIALIZED_FOR_PUBLIC_KEY
+            or pub in _CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY
+        ):
             return
+        _CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY.add(pub)
 
+    kwargs: dict[str, Any] = {"public_key": pub, "secret_key": sec}
+    host = resolve_str(lf.host)
+    if host:
+        kwargs["host"] = host
+    if lf.environment:
+        env_label = resolve_str(lf.environment)
+        if env_label:
+            kwargs["environment"] = env_label
+    if lf.release:
+        rel = resolve_str(lf.release)
+        if rel:
+            kwargs["release"] = rel
+    if lf.sample_rate is not None:
+        kwargs["sample_rate"] = float(lf.sample_rate)
+
+    try:
+        # Callback may run synchronously for an already-completed future; never
+        # hold _INIT_LOCK while registering it.
+        future = _get_executor().submit(_init_langfuse_client_sync, kwargs)
+        future.add_done_callback(lambda f: _on_init_done(f, pub))
+    except Exception:
+        logger.warning("Langfuse client initialization failed; will retry", exc_info=True)
+        with _INIT_LOCK:
+            _CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY.discard(pub)
+        return
+    logger.debug("Langfuse client initialization submitted to background thread")
+
+
+def _on_init_done(future: Future[None], pub: str) -> None:
+    """Promote successful init; log failures and clear state so retries can happen."""
+    try:
+        future.result()
+    except Exception:
+        logger.warning("Langfuse client initialization failed; will retry", exc_info=True)
+        with _INIT_LOCK:
+            _CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY.discard(pub)
+        return
+    with _INIT_LOCK:
+        _CLIENT_INIT_IN_FLIGHT_FOR_PUBLIC_KEY.discard(pub)
         _CLIENT_INITIALIZED_FOR_PUBLIC_KEY.add(pub)
-
-        kwargs: dict[str, Any] = {"public_key": pub, "secret_key": sec}
-        host = resolve_str(lf.host)
-        if host:
-            kwargs["host"] = host
-        if lf.environment:
-            env_label = resolve_str(lf.environment)
-            if env_label:
-                kwargs["environment"] = env_label
-        if lf.release:
-            rel = resolve_str(lf.release)
-            if rel:
-                kwargs["release"] = rel
-        if lf.sample_rate is not None:
-            kwargs["sample_rate"] = float(lf.sample_rate)
-
-        executor = _get_executor()
-        executor.submit(_init_langfuse_client_sync, kwargs)
-        logger.debug("Langfuse client initialization submitted to background thread")

@@ -247,6 +247,10 @@ if LANGFUSE_AVAILABLE:
                 **kwargs,
             )
 
+        def _take_traced_input(self, run_id: UUID) -> list[Any] | None:
+            """Pop traced input once, on any terminal callback path."""
+            return self._generation_traced_inputs.pop(run_id, None)
+
         @staticmethod
         def _sanitize_cancelled_error(error: BaseException) -> BaseException:
             """Replace unreadable cancellation payload text in status messages."""
@@ -263,6 +267,7 @@ if LANGFUSE_AVAILABLE:
             tags: list[str] | None = None,
             **kwargs: Any,
         ) -> Any:
+            self._take_traced_input(run_id)
             return super().on_chain_error(
                 self._sanitize_cancelled_error(error),
                 run_id=run_id,
@@ -280,6 +285,7 @@ if LANGFUSE_AVAILABLE:
             tags: list[str] | None = None,
             **kwargs: Any,
         ) -> Any:
+            self._take_traced_input(run_id)
             return super().on_llm_error(
                 self._sanitize_cancelled_error(error),
                 run_id=run_id,
@@ -290,7 +296,7 @@ if LANGFUSE_AVAILABLE:
 
         def on_llm_end(self, response: Any, *, run_id: UUID, **kwargs: Any) -> Any:
             """Handle LLM completion, ensuring structured output (tool_calls) is captured."""
-            traced_input = self._generation_traced_inputs.pop(run_id, None)
+            traced_input = self._take_traced_input(run_id)
             kwargs = dict(kwargs)
 
             if traced_input is not None:

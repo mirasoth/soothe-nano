@@ -2,6 +2,8 @@
 
 from datetime import timedelta
 
+import pytest
+
 from soothe_nano.config.models import MCPAuthHeaders, MCPServerConfig, MCPTransport
 from soothe_nano.mcp.mcp_config import make_connection_spec
 
@@ -62,17 +64,14 @@ class TestMakeConnectionSpec:
         assert spec["url"] == "https://api.example.com/mcp"
         assert spec["timeout"] == timedelta(seconds=60.0)  # timedelta for streamable_http
 
-    def test_websocket_transport(self) -> None:
-        """WebSocket transport spec."""
-        server = MCPServerConfig(
-            name="ws",
-            transport=MCPTransport.WEBSOCKET,
-            url="wss://ws.example.com/mcp",
-        )
-        spec = make_connection_spec(server)
-
-        assert spec["transport"] == "websocket"
-        assert spec["url"] == "wss://ws.example.com/mcp"
+    def test_websocket_transport_rejected(self) -> None:
+        """WebSocket transport is rejected during config validation."""
+        with pytest.raises(ValueError, match="websocket transport is not supported"):
+            MCPServerConfig(
+                name="ws",
+                transport=MCPTransport.WEBSOCKET,
+                url="wss://ws.example.com/mcp",
+            )
 
     def test_no_auth_headers(self) -> None:
         """Server without auth config."""

@@ -186,9 +186,9 @@ def estimate_token_usage(
        it. No estimated counts are added on this path — no double-counting.
     2. Otherwise, estimate:
        - `input_tokens`  = model-aware `count_tokens` over prompt messages
-         (Human / System / Tool messages) plus structural overhead per message.
-       - `output_tokens` = model-aware `count_tokens` over AI message
-         content plus structural overhead per AI message.
+         (Human / System / Tool messages) plus structural overhead for every
+         message in the list (all role tags are attributed to input).
+       - `output_tokens` = model-aware `count_tokens` over AI message content.
        - `total_tokens`  = `input_tokens + output_tokens`.
 
     Args:

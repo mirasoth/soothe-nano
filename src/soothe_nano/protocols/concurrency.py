@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConcurrencyPolicy(BaseModel):
@@ -38,7 +38,7 @@ class ConcurrencyPolicy(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    max_parallel_steps: int = 2
-    max_parallel_subagents: int = 4
-    global_max_llm_calls: int = 5
+    max_parallel_steps: int = Field(default=2, ge=0)
+    max_parallel_subagents: int = Field(default=4, ge=0)
+    global_max_llm_calls: int = Field(default=5, ge=0)
     step_parallelism: Literal["sequential", "dependency", "max"] = "dependency"
