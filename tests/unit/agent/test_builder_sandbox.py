@@ -66,12 +66,7 @@ class TestWrapSandboxBackend:
         wrapped = builder._wrap_sandbox_backend(sandbox, sandbox, None)
         assert isinstance(wrapped, CompositeBackend)
         assert wrapped.default is sandbox
-        assert set(wrapped.routes) == {
-            "/memories",
-            "/.soothe",
-            "/large_tool_results",
-            "/conversation_history",
-        }
+        assert set(wrapped.routes) == {"/memories", "/.soothe"}
         assert all(backend is not sandbox for backend in wrapped.routes.values())
 
     def test_caller_composite_trusted_as_is(self) -> None:
@@ -203,15 +198,8 @@ class TestAgentBuilderSandboxMode:
         backend_arg = captured["backend"]
         assert isinstance(backend_arg, CompositeBackend)
         assert backend_arg.default is sandbox
-        # Framework-state prefixes routed to the host: memory, .soothe state,
-        # and the upstream middleware artifact defaults (verified against
-        # FilesystemMiddleware prefix resolution under a sandbox default).
-        assert set(backend_arg.routes) == {
-            "/memories",
-            "/.soothe",
-            "/large_tool_results",
-            "/conversation_history",
-        }
+        assert set(backend_arg.routes) == {"/memories", "/.soothe"}
+        assert backend_arg.artifacts_root == "/.soothe"
 
         assert captured["filesystem_tools"] == FILESYSTEM_TOOLS_SANDBOX
         assert captured["permissions"] is None
@@ -236,7 +224,10 @@ class TestAgentBuilderSandboxMode:
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
         self._build_with_patches(cfg, None, resolve_kwargs, captured)
-        assert not isinstance(captured["backend"], CompositeBackend)
+        backend_arg = captured["backend"]
+        assert isinstance(backend_arg, CompositeBackend)
+        assert backend_arg.routes == {}
+        assert backend_arg.artifacts_root == "/.soothe"
         assert captured["filesystem_tools"] == FILESYSTEM_TOOLS_AGENT
         assert captured["permissions"] is None
         assert resolve_kwargs.get("sandbox_backend") is None
@@ -262,6 +253,51 @@ class TestAgentBuilderSandboxMode:
 
     def test_sandbox_backend_is_protocol_instance(self) -> None:
         assert isinstance(make_sandbox(), SandboxBackendProtocol)
+
+
+class TestArtifactsRootNamespace:
+    """Summarization offloads must stay under the workspace's .soothe namespace."""
+
+    def test_wrap_sets_private_artifacts_root(self) -> None:
+        from soothe_nano.workspace import FrameworkFilesystem
+
+        host = FrameworkFilesystem.initialize(SootheConfig())
+        wrapped = AgentBuilder._wrap_artifacts_root(host)
+        assert isinstance(wrapped, CompositeBackend)
+        assert wrapped.default is host
+        assert wrapped.routes == {}
+        assert wrapped.artifacts_root == "/.soothe"
+
+    def test_wrap_leaves_composite_untouched(self) -> None:
+        composite = CompositeBackend(
+            default=make_sandbox(), routes={"/memories": make_sandbox()}
+        )
+        assert AgentBuilder._wrap_artifacts_root(composite) is composite
+
+    def test_upstream_derives_private_history_prefix(self) -> None:
+        from soothe_deepagents.middleware.summarization import (
+            SummarizationMiddleware,
+        )
+
+        from soothe_nano.workspace import FrameworkFilesystem
+
+        wrapped = AgentBuilder._wrap_artifacts_root(
+            FrameworkFilesystem.initialize(SootheConfig())
+        )
+        middleware = SummarizationMiddleware(
+            model=MagicMock(), backend=wrapped, trigger=("tokens", 1000)
+        )
+        assert middleware._history_path_prefix == "/.soothe/conversation_history"
+        assert middleware._large_tool_results_prefix == "/.soothe/large_tool_results"
+
+    def test_host_build_backend_derives_private_history_prefix(self) -> None:
+        cfg = SootheConfig()
+        captured: dict[str, Any] = {}
+        resolve_kwargs: dict[str, Any] = {}
+        TestAgentBuilderSandboxMode()._build_with_patches(
+            cfg, None, resolve_kwargs, captured
+        )
+        assert captured["backend"].artifacts_root == "/.soothe"
 
 
 class TestSandboxToolPlacementGate:

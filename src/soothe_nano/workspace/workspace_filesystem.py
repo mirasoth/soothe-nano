@@ -113,7 +113,7 @@ def _read_result_for_path(
             file_data=FileData(content="".join(lines[start_idx:end_idx]), encoding="utf-8")
         )
 
-    # Legacy nano-shaped read (should not appear after cutover)
+    # Unexpected backend shape: fail closed.
     return ReadResult(error=f"Unexpected read result for '{display_path}'")
 
 

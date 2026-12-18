@@ -127,12 +127,9 @@ class AgentBuilder:
 
         self._load_plugins()
 
-        # Backend resolution must precede tool resolution: a sandbox backend
-        # rebinds the shell tool group and rewrites the FS surface below.
-        # When sandbox.enabled is set in config and no explicit backend is
-        # passed, the builder creates a sandbox backend via the
-        # SandboxBackendFactory — the consuming integration does not need to
-        # call any sandbox SDK directly.
+        # Backend resolution precedes tool resolution: a sandbox backend
+        # rebinds the shell group and rewrites the FS surface below. With
+        # sandbox.enabled and no explicit backend, the factory creates one.
         self._validate_sandbox_risk_posture()
         if backend is None and self._config.security.sandbox.enabled:
             resolved_backend = self._create_sandbox_backend()
@@ -143,6 +140,7 @@ class AgentBuilder:
             resolved_backend = self._wrap_sandbox_backend(
                 sandbox_backend, resolved_backend, resolved_policy
             )
+        resolved_backend = self._wrap_artifacts_root(resolved_backend)
 
         tools_start = time.perf_counter()
         excluded_groups: set[str] = set()
@@ -613,6 +611,23 @@ class AgentBuilder:
         candidate = getattr(backend, "default", backend)
         return candidate if isinstance(candidate, SandboxBackendProtocol) else None
 
+    @staticmethod
+    def _wrap_artifacts_root(backend: Any) -> Any:
+        """Advertise ``/.soothe`` as the artifacts root to upstream middleware.
+
+        Upstream reads ``artifacts_root`` only from ``CompositeBackend``; an
+        identity route keeps every path resolvable by the wrapped backend.
+        """
+        from soothe_deepagents.backends.composite import CompositeBackend
+
+        if isinstance(backend, CompositeBackend) or not hasattr(backend, "read"):
+            return backend
+        return CompositeBackend(
+            default=backend,
+            routes={},
+            artifacts_root="/.soothe",
+        )
+
     def _wrap_sandbox_backend(
         self,
         sandbox_backend: Any,
@@ -621,18 +636,10 @@ class AgentBuilder:
     ) -> Any:
         """Route framework state (``/memories``, ``/.soothe``) to the host.
 
-        A bare sandbox backend passed by the caller is wrapped so memory and
-        framework state survive sandbox teardown; a composite assembled by
-        the caller is trusted as-is.
-
-        Framework-state prefixes cover the upstream middleware defaults
-        (verified: ``FilesystemMiddleware`` resolves them to absolute
-        ``/large_tool_results`` and ``/conversation_history`` under an
-        execution-capable backend). The host backend's virtual-root
-        semantics map every routed prefix to ``<host-workspace>/...``,
-        exactly like non-sandbox mode. Guest-space paths such as
-        ``/workspace/.soothe/background/bg-*.log`` intentionally fall
-        through to the sandbox default.
+        Bare sandbox backends are wrapped so state survives teardown; a
+        caller-supplied composite is trusted as-is. ``/.soothe`` covers
+        middleware artifacts under the private namespace; guest paths such
+        as ``/workspace/.soothe/...`` fall through to the sandbox default.
         """
         from soothe_deepagents.backends.composite import CompositeBackend
 
@@ -644,9 +651,8 @@ class AgentBuilder:
             routes={
                 "/memories": host_backend,
                 "/.soothe": host_backend,
-                "/large_tool_results": host_backend,
-                "/conversation_history": host_backend,
             },
+            artifacts_root="/.soothe",
         )
 
     _SANDBOX_HOST_INFRA_TOOL_NAMES = frozenset(

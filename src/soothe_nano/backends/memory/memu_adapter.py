@@ -15,10 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class MemUMemory(MemoryProtocol):
-    """MemoryProtocol implementation wrapping MemuMemoryStore.
-
-    Adapts the new internal memU implementation to the MemoryProtocol interface.
-    """
+    """MemoryProtocol implementation wrapping MemuMemoryStore."""
 
     def __init__(
         self,

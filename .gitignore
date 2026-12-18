@@ -41,5 +41,4 @@ env/
 .backups/
 uv.lock
 .omcr/
-conversation_history/
 output/
