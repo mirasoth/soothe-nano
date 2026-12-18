@@ -43,12 +43,12 @@ class MemUMemory(MemoryProtocol):
 
         logger.info("MemU memory backend initialized at %s", self._memory_dir)
 
-    def _store_for(self, user_id: str | None) -> MemuMemoryStore:
-        """Return a store bound to one (agent, user) scope."""
+    def _store_for(self) -> MemuMemoryStore:
+        """Return the store for this adapter's single memory scope."""
         return MemuMemoryStore(
             memory_dir=str(self._memory_dir),
             agent_id=self._agent_id,
-            user_id=user_id or "default_user",
+            user_id="default_user",  # single shared scope; per-item thread is kept in metadata
             llm_client=self._llm_adapter,
             enable_embeddings=True,
         )
@@ -75,7 +75,7 @@ class MemUMemory(MemoryProtocol):
             created_at=item.created_at,
         )
 
-        return await self._store_for(item.source_thread).add(memu_item)
+        return await self._store_for().add(memu_item)
 
     async def recall(self, query: str, limit: int = 5) -> list[SootheMemoryItem]:
         """Retrieve items by semantic relevance.
@@ -87,7 +87,7 @@ class MemUMemory(MemoryProtocol):
         Returns:
             Matching items ordered by relevance.
         """
-        results = await self._store_for(None).search(query=query, limit=limit)
+        results = await self._store_for().search(query=query, limit=limit)
 
         soothe_items = []
         for result in results:
@@ -118,7 +118,7 @@ class MemUMemory(MemoryProtocol):
 
         # Use get_all with tag filter
         filter_obj = MemoryFilter(tags=tags)
-        items = await self._store_for(None).get_all(filters=filter_obj, limit=limit)
+        items = await self._store_for().get_all(filters=filter_obj, limit=limit)
 
         # Convert and sort by importance
         soothe_items = []
@@ -147,7 +147,7 @@ class MemUMemory(MemoryProtocol):
         Returns:
             True if the item was found and removed.
         """
-        return await self._store_for(None).delete(item_id)
+        return await self._store_for().delete(item_id)
 
     async def update(self, item_id: str, content: str) -> None:
         """Update an existing memory item's content.
@@ -159,7 +159,7 @@ class MemUMemory(MemoryProtocol):
         Raises:
             KeyError: If no item with the given ID exists.
         """
-        success = await self._store_for(None).update(
+        success = await self._store_for().update(
             item_id,
             updates={"content": content},
         )

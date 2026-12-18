@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from soothe_nano.backends.memory.memu.llm_client import ChatCompletionResponse
 from soothe_nano.backends.memory.memu.models import MemoryItem as MemuMemoryItem
 from soothe_nano.backends.memory.memu.models import SearchResult
 from soothe_nano.backends.memory.memu_adapter import MemUMemory
@@ -49,8 +52,11 @@ def mock_memory_store():
 
 
 @pytest.fixture(autouse=True)
-def _patched_store(mock_memory_store):
-    """Patch MemuMemoryStore for every test in this module."""
+def _patched_store(request, mock_memory_store):
+    """Patch MemuMemoryStore unless a test opts out for real-store coverage."""
+    if "real_store" in request.keywords:
+        yield None
+        return
     with patch(
         "soothe_nano.backends.memory.memu_adapter.MemuMemoryStore",
         return_value=mock_memory_store,
@@ -59,7 +65,7 @@ def _patched_store(mock_memory_store):
 
 
 def _memory(mock_config, mock_memory_store) -> MemUMemory:
-    """Build an adapter whose per-request stores are the shared mock."""
+    """Build an adapter whose store is the shared mock."""
     return MemUMemory(config=mock_config)
 
 
@@ -93,16 +99,16 @@ class TestMemUMemoryRemember:
         mock_memory_store.add.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_remember_binds_store_to_source_thread(
+    async def test_remember_uses_single_shared_scope(
         self, mock_config, mock_memory_store, _patched_store
     ):
-        """Each remember() creates a store scoped to its source thread."""
+        """All operations use one scope so remember/recall share mappings."""
         memory = MemUMemory(config=mock_config)
         await memory.remember(MemoryItem(content="a", source_thread="thread-a"))
-        await memory.remember(MemoryItem(content="b", source_thread="thread-b"))
+        await memory.recall("a")
 
         users = [call.kwargs["user_id"] for call in _patched_store.call_args_list]
-        assert users == ["thread-a", "thread-b"]
+        assert users == ["default_user", "default_user"]
 
     @pytest.mark.asyncio
     async def test_remember_with_metadata(self, mock_config, mock_memory_store):
@@ -201,3 +207,65 @@ class TestIntegration:
         assert len(await memory.recall("Test")) > 0
         await memory.update(memory_id, "Updated test")
         assert await memory.forget(memory_id) is True
+
+
+@pytest.mark.real_store
+class TestRealStoreRoundTrip:
+    """Round-trip coverage with a real MemuMemoryStore (no store mocks)."""
+
+    @pytest.mark.asyncio
+    async def test_remember_then_recall_with_source_thread(self, mock_config, tmp_path: Path):
+        """A memory written with a source_thread is visible to recall/forget/update."""
+        mock_config.agent.protocols.memory.persist_dir = str(tmp_path)
+
+        class _StubLLM:
+            def completion(self, messages, **kwargs):
+                return "The user prefers async concurrency."
+
+            def chat_completion(self, messages, tools=None, tool_choice="auto", **kwargs):
+                return ChatCompletionResponse(success=True, content="", tool_calls=[], error=None)
+
+            def simple_chat(self, message):
+                return "The user prefers async concurrency."
+
+            def embed(self, text):
+                return [1.0, 0.0] if "async" in text else [0.9, 0.1]
+
+            def embed_batch(self, texts):
+                return [self.embed(t) for t in texts]
+
+            def get_embedding_dimensions(self):
+                return 2
+
+        mock_config.create_chat_model.return_value = MagicMock()
+        mock_config.create_embedding_model.return_value = MagicMock()
+        with patch(
+            "soothe_nano.backends.memory.memu_adapter.LangChainLLMAdapter",
+            return_value=_StubLLM(),
+        ):
+            memory = MemUMemory(config=mock_config)
+
+        item = MemoryItem(content="The user prefers async concurrency.", source_thread="thread-a")
+        memory_id = await memory.remember(item)
+
+        # Only default_user mappings should be written; no per-thread file exists.
+        assert (tmp_path / "test_agent_default_user_mappings.json").is_file()
+        assert not list(tmp_path.glob("test_agent_thread-a_mappings.json"))
+
+        recalled = await memory.recall("async concurrency", limit=5)
+        assert [entry.id for entry in recalled] == [memory_id]
+        assert [entry.source_thread for entry in recalled] == ["thread-a"]
+
+        tagged = await memory.recall_by_tags(item.tags, limit=5)
+        assert [entry.id for entry in tagged] == [memory_id]
+
+        await memory.update(memory_id, "Updated content")
+        assert (
+            json.loads((tmp_path / "test_agent_default_user_mappings.json").read_text())[memory_id][
+                "content"
+            ]
+            == "Updated content"
+        )
+
+        assert await memory.forget(memory_id) is True
+        assert await memory.recall("async concurrency", limit=5) == []

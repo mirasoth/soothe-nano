@@ -398,6 +398,8 @@ class LocalFilesystem(UnifiedFilesystem):
 
         lines = content.splitlines(keepends=True)
         start_idx = max(offset, 0)
+        if not lines:
+            return ReadResult(file_data=FileData(content="", encoding=encoding))
         if start_idx >= len(lines):
             raise FilesystemError(
                 f"Line offset {offset} exceeds file length ({len(lines)} lines)",

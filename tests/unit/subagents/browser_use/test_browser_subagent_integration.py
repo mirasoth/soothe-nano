@@ -3,9 +3,10 @@
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from soothe_nano.config import SootheConfig
 from soothe_nano.subagents.browser_use import create_browser_use_subagent
@@ -147,3 +148,78 @@ def test_browser_use_mode_reaches_agent(mode: str) -> None:
     llm = ChatOpenAI(model="test-model", api_key="test-key")
     agent = Agent(task="noop", llm=llm, mode=mode, use_vision=False)
     assert agent.mode == mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_run", [False, True])
+async def test_config_dir_env_restored_after_run(tmp_path: Path, fail_run: bool) -> None:
+    """BROWSER_USE_CONFIG_DIR is scoped to a run on both success and error paths."""
+    from soothe_nano.subagents.browser_use.implementation import _build_browser_use_graph
+
+    runtime_dir = str(tmp_path / "runtime")
+    config = BrowserUseSubagentConfig(
+        runtime_dir=runtime_dir,
+        cleanup_on_exit=False,
+        disable_telemetry=False,
+    )
+
+    fake_result = MagicMock()
+    fake_result.status = "completed"
+    fake_result.steps = 1
+    fake_result.error = None
+    fake_result.final_result.return_value = "done"
+    fake_result.history = MagicMock()
+    fake_result.history.messages = []
+
+    fake_agent = MagicMock()
+    if fail_run:
+        fake_agent.run = AsyncMock(side_effect=RuntimeError("browser exploded"))
+    else:
+        fake_agent.run = AsyncMock(return_value=fake_result)
+
+    observed: list[str | None] = []
+    during_run: list[str | None] = []
+
+    async def _capture_run(*_args, **_kwargs):
+        during_run.append(os.environ.get("BROWSER_USE_CONFIG_DIR"))
+        if fail_run:
+            raise RuntimeError("browser exploded")
+        return fake_result
+
+    fake_agent.run = AsyncMock(side_effect=_capture_run)
+
+    def _capture_config_dir(*_args, **_kwargs):
+        observed.append(os.environ.get("BROWSER_USE_CONFIG_DIR"))
+        return fake_agent
+
+    original = os.environ.get("BROWSER_USE_CONFIG_DIR")
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch(
+            "soothe_nano.subagents.browser_use.implementation._resolve_browser_llm_credentials",
+            return_value=("model", None, None),
+        ),
+        patch(
+            "soothe_nano.subagents.browser_use.implementation._suppress_external_browser_loggers",
+        ),
+        patch("browser_use.Agent", side_effect=_capture_config_dir),
+        patch("browser_use.Browser"),
+        patch("browser_use.llm.ChatOpenAI"),
+        patch(
+            "soothe_nano.subagents.browser_use.implementation._synthesize_browser_use_result",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "soothe_nano.subagents.browser_use.implementation._apply_browser_use_synthesis_decision",
+            return_value=("done", "done", False, True),
+        ),
+    ):
+        graph = _build_browser_use_graph(config=config, soothe_config=SootheConfig())
+        await graph.ainvoke(
+            {"messages": [HumanMessage(content="open a page")]},
+        )
+
+    assert observed == [runtime_dir]
+    assert during_run == [runtime_dir]
+    assert os.environ.get("BROWSER_USE_CONFIG_DIR") == original

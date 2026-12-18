@@ -13,7 +13,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -159,7 +159,7 @@ class MemuMemoryStore:
                 if hasattr(existing_item, key):
                     setattr(existing_item, key, value)
 
-            existing_item.updated_at = datetime.now(datetime.UTC)
+            existing_item.updated_at = datetime.now(UTC)
             existing_item.version += 1
 
             # Store updated mapping

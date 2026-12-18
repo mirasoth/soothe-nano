@@ -269,9 +269,7 @@ class TestArtifactsRootNamespace:
         assert wrapped.artifacts_root == "/.soothe"
 
     def test_wrap_leaves_composite_untouched(self) -> None:
-        composite = CompositeBackend(
-            default=make_sandbox(), routes={"/memories": make_sandbox()}
-        )
+        composite = CompositeBackend(default=make_sandbox(), routes={"/memories": make_sandbox()})
         assert AgentBuilder._wrap_artifacts_root(composite) is composite
 
     def test_upstream_derives_private_history_prefix(self) -> None:
@@ -281,9 +279,7 @@ class TestArtifactsRootNamespace:
 
         from soothe_nano.workspace import FrameworkFilesystem
 
-        wrapped = AgentBuilder._wrap_artifacts_root(
-            FrameworkFilesystem.initialize(SootheConfig())
-        )
+        wrapped = AgentBuilder._wrap_artifacts_root(FrameworkFilesystem.initialize(SootheConfig()))
         middleware = SummarizationMiddleware(
             model=MagicMock(), backend=wrapped, trigger=("tokens", 1000)
         )
@@ -294,9 +290,7 @@ class TestArtifactsRootNamespace:
         cfg = SootheConfig()
         captured: dict[str, Any] = {}
         resolve_kwargs: dict[str, Any] = {}
-        TestAgentBuilderSandboxMode()._build_with_patches(
-            cfg, None, resolve_kwargs, captured
-        )
+        TestAgentBuilderSandboxMode()._build_with_patches(cfg, None, resolve_kwargs, captured)
         assert captured["backend"].artifacts_root == "/.soothe"
 
 

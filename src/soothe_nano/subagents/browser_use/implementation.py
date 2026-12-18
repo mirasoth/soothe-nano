@@ -15,6 +15,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
+from unittest.mock import patch
 
 if TYPE_CHECKING:
     from soothe_deepagents.middleware.subagents import CompiledSubAgent
@@ -404,6 +405,12 @@ def _build_browser_use_graph(
         browser_runtime_dir = browser_config.runtime_dir or str(get_browser_runtime_dir())
         run_id = uuid.uuid4().hex[:8]
 
+        # browser_use resolves its config directory from the environment at each
+        # access; scope the override to this run so concurrent runs and unrelated
+        # code do not inherit it.
+        config_dir_patch = patch.dict(os.environ, {"BROWSER_USE_CONFIG_DIR": browser_runtime_dir})
+        config_dir_patch.start()
+
         ephemeral_profile_dir: str | None = None
         if browser_config.user_data_dir:
             browser_user_data_dir = browser_config.user_data_dir
@@ -418,8 +425,6 @@ def _build_browser_use_graph(
             )
         else:
             browser_user_data_dir = str(get_browser_user_data_dir())
-
-        os.environ["BROWSER_USE_CONFIG_DIR"] = browser_runtime_dir
 
         _suppress_external_browser_loggers()
 
@@ -635,6 +640,7 @@ def _build_browser_use_graph(
                 logger,
             )
         finally:
+            config_dir_patch.stop()
             if ephemeral_profile_dir:
                 import shutil
 

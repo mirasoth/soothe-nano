@@ -104,6 +104,20 @@ class TestUnifiedFilesystem:
         assert "Hello, World!" in result.file_data["content"]
         assert result.file_data["encoding"] == "utf-8"
 
+    def test_read_empty_file(self, temp_workspace: LocalFilesystem) -> None:
+        """Reading a zero-byte file returns empty content, not an error."""
+        (temp_workspace.workspace / "empty.txt").touch()
+        result = temp_workspace.read("empty.txt")
+        assert _read_text(result) == ""
+        assert result.file_data["encoding"] == "utf-8"
+
+    @pytest.mark.asyncio
+    async def test_aread_empty_file(self, temp_workspace: LocalFilesystem) -> None:
+        """Async reads of zero-byte files also return empty content."""
+        (temp_workspace.workspace / "empty.txt").touch()
+        result = await temp_workspace.aread("empty.txt")
+        assert _read_text(result) == ""
+
     def test_read_with_offset(self, temp_workspace: LocalFilesystem) -> None:
         """Test reading with offset (0-indexed lines)."""
         temp_workspace.write("offset.txt", "A\nB\nC\nD\nE\nF\n")
@@ -116,6 +130,12 @@ class TestUnifiedFilesystem:
         result = temp_workspace.read("limit.txt", limit=5)
         assert _read_text(result) == "A\nB\nC\nD\nE\n"
         assert len(_read_text(result).splitlines()) == 5
+
+    def test_read_past_eof_still_errors(self, temp_workspace: LocalFilesystem) -> None:
+        """An offset past the end of a non-empty file remains an error."""
+        temp_workspace.write("short.txt", "only line\n")
+        with pytest.raises(FilesystemError, match="exceeds file length"):
+            temp_workspace.read("short.txt", offset=5)
 
     def test_read_not_found(self, temp_workspace: LocalFilesystem) -> None:
         """Test reading non-existent file."""

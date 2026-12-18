@@ -83,16 +83,19 @@ class SqliteStoreRuntime:
         """Register a connection hook and apply it to every open connection."""
         if hook is None:
             return
+        # Snapshot open connections before taking the hook lock: _open_connection
+        # takes the hook lock while the caller may hold _init_lock/_pool_lock,
+        # so nesting those locks here would invert the lock order.
+        conns: list[sqlite3.Connection] = []
+        with self._init_lock:
+            if self._writer_conn is not None:
+                conns.append(self._writer_conn)
+        with self._pool_lock:
+            conns.extend(self._reader_pool)
         with self._configure_connection_lock:
             if any(h is hook for h in self._configured_hooks):
                 return
             self._configured_hooks.append(hook)
-            conns: list[sqlite3.Connection] = []
-            with self._init_lock:
-                if self._writer_conn is not None:
-                    conns.append(self._writer_conn)
-            with self._pool_lock:
-                conns.extend(self._reader_pool)
         for conn in conns:
             hook(conn)
 

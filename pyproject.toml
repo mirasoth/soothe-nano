@@ -124,4 +124,5 @@ addopts = "-v --strict-markers"
 markers = [
     "asyncio: mark test as async",
     "integration: mark test as integration test",
+    "real_store: test uses a real memory store instead of mocks",
 ]

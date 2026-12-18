@@ -1,4 +1,4 @@
-"""Unit tests for SqliteStoreRuntime / Registry (IG-647 / RFC-801)."""
+"""Unit tests for SqliteStoreRuntime / Registry."""
 
 from __future__ import annotations
 
@@ -134,6 +134,37 @@ def test_reused_runtime_applies_late_connection_hook(tmp_path: Path) -> None:
     assert first.run_read_sync(check_new) == 7
     SqliteRuntimeRegistry.release_sync(db)
     SqliteRuntimeRegistry.release_sync(db)
+
+
+def test_concurrent_acquire_hook_and_first_use(tmp_path: Path) -> None:
+    """Concurrent hook registration and first connection open must not deadlock."""
+    db = tmp_path / "concurrent.db"
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(8)
+
+    def hook_for(index: int):
+        def hook(conn: sqlite3.Connection) -> None:
+            conn.execute(f"PRAGMA user_version = {index}")
+
+        return hook
+
+    def worker(index: int) -> None:
+        try:
+            barrier.wait(timeout=10)
+            runtime = SqliteRuntimeRegistry.acquire(db, configure_connection=hook_for(index))
+            runtime.run_write_sync(lambda c: c.execute("CREATE TABLE IF NOT EXISTS t (i INTEGER)"))
+            runtime.run_read_sync(lambda c: c.execute("SELECT COUNT(*) FROM t").fetchone())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            SqliteRuntimeRegistry.release_sync(db)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, i) for i in range(8)]
+        for future in futures:
+            future.result(timeout=30)
+
+    assert not errors, errors
 
 
 @pytest.mark.asyncio
