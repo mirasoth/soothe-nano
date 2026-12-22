@@ -367,6 +367,7 @@ _HOST_ROOT_SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
     "/root/**",
     "/sys/**",
     "/Users/**",
+    "/tmp/**",
     "/var/**",
     "/Volumes/**",
 )

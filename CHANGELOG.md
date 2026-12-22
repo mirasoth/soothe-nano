@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-22
+
+### Fixed
+
+- Operation-security guard now classifies `/tmp` as a sensitive host-root path on Linux, so absolute `/tmp/...` reads outside the workspace report `filesystem.sensitive_system_path` consistently across platforms (previously `filesystem.workspace_boundary` on Linux due to `/tmp/**` missing from the host-root patterns).
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.2.0...v2.2.1
+
 ## [2.2.0] - 2026-12-16
 
 ### Added
