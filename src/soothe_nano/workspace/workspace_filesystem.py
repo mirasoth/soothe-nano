@@ -200,22 +200,22 @@ class NormalizedPathBackend:
             display_path=path,
         )
 
-    def write(self, path: str, content: str | bytes) -> WriteResult:
+    def write(self, path: str, content: str | bytes, *, backup: bool = False) -> WriteResult:
         from soothe_nano.filesystem.exceptions import FilesystemError
 
         normalized = self._normalize_path(path)
         try:
-            result = self._fs.write(normalized, content)
+            result = self._fs.write(normalized, content, backup=backup)
         except FilesystemError as exc:
             return WriteResult(error=str(exc))
         return WriteResult(path=result.path)
 
-    async def awrite(self, path: str, content: str | bytes) -> WriteResult:
+    async def awrite(self, path: str, content: str | bytes, *, backup: bool = False) -> WriteResult:
         from soothe_nano.filesystem.exceptions import FilesystemError
 
         normalized = self._normalize_path(path)
         try:
-            result = await self._fs.awrite(normalized, content)
+            result = await self._fs.awrite(normalized, content, backup=backup)
         except FilesystemError as exc:
             return WriteResult(error=str(exc))
         return WriteResult(path=result.path)
@@ -228,6 +228,7 @@ class NormalizedPathBackend:
         replace_all: bool = False,
         *,
         edits: list[dict[str, Any]] | None = None,
+        backup: bool = True,
     ) -> EditResult:
         # Positional order matches BackendProtocol:
         # edit(path, old_string, new_string, replace_all=False).
@@ -253,13 +254,17 @@ class NormalizedPathBackend:
                     old = edit_item.get("old_string", "")
                     new = edit_item.get("new_string", "")
                     item_replace_all = bool(edit_item.get("replace_all", False))
-                    result = self._fs.edit(normalized, old, new, replace_all=item_replace_all)
+                    result = self._fs.edit(
+                        normalized, old, new, replace_all=item_replace_all, backup=backup
+                    )
                     if hasattr(result, "error") and result.error:
                         return EditResult(error=result.error)
                     total_occurrences += int(getattr(result, "occurrences", None) or 1)
                 return EditResult(path=normalized, occurrences=total_occurrences)
             if old_string is not None and new_string is not None:
-                result = self._fs.edit(normalized, old_string, new_string, replace_all=replace_all)
+                result = self._fs.edit(
+                    normalized, old_string, new_string, replace_all=replace_all, backup=backup
+                )
                 if hasattr(result, "error") and result.error:
                     return EditResult(error=result.error)
                 return EditResult(
@@ -279,6 +284,7 @@ class NormalizedPathBackend:
         replace_all: bool = False,
         *,
         edits: list[dict[str, Any]] | None = None,
+        backup: bool = True,
     ) -> EditResult:
         normalized = self._normalize_path(path)
         try:
@@ -302,7 +308,7 @@ class NormalizedPathBackend:
                     new = edit_item.get("new_string", "")
                     item_replace_all = bool(edit_item.get("replace_all", False))
                     result = await self._fs.aedit(
-                        normalized, old, new, replace_all=item_replace_all
+                        normalized, old, new, replace_all=item_replace_all, backup=backup
                     )
                     if hasattr(result, "error") and result.error:
                         return EditResult(error=result.error)
@@ -310,7 +316,7 @@ class NormalizedPathBackend:
                 return EditResult(path=normalized, occurrences=total_occurrences)
             if old_string is not None and new_string is not None:
                 result = await self._fs.aedit(
-                    normalized, old_string, new_string, replace_all=replace_all
+                    normalized, old_string, new_string, replace_all=replace_all, backup=backup
                 )
                 if hasattr(result, "error") and result.error:
                     return EditResult(error=result.error)
@@ -642,11 +648,11 @@ class WorkspaceAwareBackend(BackendProtocol):
     async def aread(self, path: str, offset: int = 0, limit: int | None = None) -> ReadResult:
         return await self._get_backend().aread(path, offset, limit)
 
-    def write(self, path: str, content: str | bytes) -> WriteResult:
-        return self._get_backend().write(path, content)
+    def write(self, path: str, content: str | bytes, *, backup: bool = False) -> WriteResult:
+        return self._get_backend().write(path, content, backup=backup)
 
-    async def awrite(self, path: str, content: str | bytes) -> WriteResult:
-        return await self._get_backend().awrite(path, content)
+    async def awrite(self, path: str, content: str | bytes, *, backup: bool = False) -> WriteResult:
+        return await self._get_backend().awrite(path, content, backup=backup)
 
     def edit(
         self,
@@ -656,14 +662,21 @@ class WorkspaceAwareBackend(BackendProtocol):
         replace_all: bool = False,
         *,
         edits: list[dict[str, Any]] | None = None,
+        backup: bool = True,
     ) -> EditResult:
         # Positional order must match BackendProtocol / deepagents middleware:
         # edit(path, old_string, new_string, replace_all=...).
         # Batch `edits` is keyword-only so it cannot steal replace_all's slot.
         if edits is not None:
-            return self._get_backend().edit(path, replace_all=replace_all, edits=edits)
+            return self._get_backend().edit(
+                path, replace_all=replace_all, edits=edits, backup=backup
+            )
         return self._get_backend().edit(
-            path, old_string=old_string, new_string=new_string, replace_all=replace_all
+            path,
+            old_string=old_string,
+            new_string=new_string,
+            replace_all=replace_all,
+            backup=backup,
         )
 
     async def aedit(
@@ -674,11 +687,18 @@ class WorkspaceAwareBackend(BackendProtocol):
         replace_all: bool = False,
         *,
         edits: list[dict[str, Any]] | None = None,
+        backup: bool = True,
     ) -> EditResult:
         if edits is not None:
-            return await self._get_backend().aedit(path, replace_all=replace_all, edits=edits)
+            return await self._get_backend().aedit(
+                path, replace_all=replace_all, edits=edits, backup=backup
+            )
         return await self._get_backend().aedit(
-            path, old_string=old_string, new_string=new_string, replace_all=replace_all
+            path,
+            old_string=old_string,
+            new_string=new_string,
+            replace_all=replace_all,
+            backup=backup,
         )
 
     def ls(self, path: str = ".") -> LsResult:
