@@ -149,7 +149,8 @@ class SootheFilesystemMiddleware(FilesystemMiddleware):
     validation follow the standard deepagents patterns.
 
     Args:
-        backup_enabled: Prefer delete backups when callers omit an explicit flag.
+        backup_enabled: Enable delete backups by default when callers omit an
+            explicit ``backup`` flag.
         backup_dir: Workspace-relative or absolute backup directory.
         workspace_root: Root directory for workspace operations.
         workspace_backend_factory: Optional factory returning a backend for a
@@ -172,7 +173,8 @@ class SootheFilesystemMiddleware(FilesystemMiddleware):
         """Initialize the filesystem middleware and verify apply_diff support.
 
         Args:
-            backup_enabled: Compatibility flag for delete backup preference.
+            backup_enabled: Enable delete backups by default when callers omit
+                an explicit ``backup`` flag.
             backup_dir: Custom backup directory.
             workspace_root: Workspace root directory for path resolution.
             workspace_backend_factory: Factory taking a workspace path and
@@ -237,7 +239,7 @@ class SootheFilesystemMiddleware(FilesystemMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        """Inject default backup_dir for delete, then coerce provider-safe results."""
+        """Inject delete backup defaults, then coerce provider-safe results."""
         request = self._request_with_default_backup_dir(request)
         result = super().wrap_tool_call(request, handler)
         return coerce_provider_safe_tool_message(result)
@@ -247,7 +249,7 @@ class SootheFilesystemMiddleware(FilesystemMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        """Async variant of delete backup_dir injection + provider-safe coercion."""
+        """Async variant of delete backup defaults + provider-safe coercion."""
         request = self._request_with_default_backup_dir(request)
         result = await super().awrap_tool_call(request, handler)
         return coerce_provider_safe_tool_message(result)
@@ -257,12 +259,16 @@ class SootheFilesystemMiddleware(FilesystemMiddleware):
         if not isinstance(tool_call, dict) or tool_call.get("name") != "delete":
             return request
         args = tool_call.get("args")
-        if not isinstance(args, dict) or args.get("backup_dir") is not None:
+        if not isinstance(args, dict):
             return request
-        modified = {
-            **tool_call,
-            "args": {**args, "backup_dir": self._resolved_delete_backup_dir()},
-        }
+        defaults: dict[str, Any] = {}
+        if args.get("backup") is None:
+            defaults["backup"] = self._backup_enabled
+        if args.get("backup_dir") is None:
+            defaults["backup_dir"] = self._resolved_delete_backup_dir()
+        if not defaults:
+            return request
+        modified = {**tool_call, "args": {**args, **defaults}}
         return request.override(tool_call=modified)
 
     def _get_backend(self, runtime: ToolRuntime | None = None) -> BackendProtocol:

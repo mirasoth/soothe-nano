@@ -311,24 +311,26 @@ class TestDeleteTool:
         assert not any((tmp_path / ".soothe" / "backups").glob("*"))
 
     def test_delete_nonexistent_file(
-        self, tmp_path: Path, middleware: SootheFilesystemMiddleware
+        self, tmp_path: Path, middleware_no_backup: SootheFilesystemMiddleware
     ) -> None:
-        tool = self._get_tool(middleware)
-        result = _invoke_tool(middleware, tool, {"file_path": str(tmp_path / "nonexistent.txt")})
+        tool = self._get_tool(middleware_no_backup)
+        result = _invoke_tool(
+            middleware_no_backup, tool, {"file_path": str(tmp_path / "nonexistent.txt")}
+        )
         text = _tool_output_text(result)
 
         assert "Error" in text
         assert "not found" in text.lower()
 
     def test_delete_directory_recursively(
-        self, tmp_path: Path, middleware: SootheFilesystemMiddleware
+        self, tmp_path: Path, middleware_no_backup: SootheFilesystemMiddleware
     ) -> None:
         test_dir = tmp_path / "mydir"
         test_dir.mkdir()
         (test_dir / "nested.txt").write_text("x")
 
-        tool = self._get_tool(middleware)
-        result = _invoke_tool(middleware, tool, {"file_path": str(test_dir)})
+        tool = self._get_tool(middleware_no_backup)
+        result = _invoke_tool(middleware_no_backup, tool, {"file_path": str(test_dir)})
         text = _tool_output_text(result)
 
         assert "Deleted" in text
@@ -489,3 +491,65 @@ class TestCustomBackupDir:
         tool = next(t for t in middleware.tools if t.name == "delete")
         _invoke_tool(middleware, tool, {"file_path": str(test_file), "backup": True})
         assert any((tmp_path / ".soothe" / "backups").glob("x.txt.*.bak"))
+
+    def test_backup_enabled_defaults_delete_backup_to_true(self, tmp_path: Path) -> None:
+        """backup_enabled=True injects backup=True when the call omits backup."""
+        backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=False)
+        middleware = SootheFilesystemMiddleware(backend=backend, backup_enabled=True)
+        test_file = tmp_path / "default_backup.txt"
+        test_file.write_text("content")
+
+        tool = next(t for t in middleware.tools if t.name == "delete")
+        result = _invoke_tool(middleware, tool, {"file_path": str(test_file)})
+        text = _tool_output_text(result)
+
+        assert "Deleted" in text
+        assert "backup:" in text
+        assert not test_file.exists()
+        assert any((tmp_path / ".soothe" / "backups").glob("default_backup.txt.*.bak"))
+
+    def test_backup_enabled_false_defaults_delete_backup_to_false(self, tmp_path: Path) -> None:
+        """backup_enabled=False injects backup=False when the call omits backup."""
+        backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=False)
+        middleware = SootheFilesystemMiddleware(backend=backend, backup_enabled=False)
+        test_file = tmp_path / "no_default_backup.txt"
+        test_file.write_text("content")
+
+        tool = next(t for t in middleware.tools if t.name == "delete")
+        result = _invoke_tool(middleware, tool, {"file_path": str(test_file)})
+        text = _tool_output_text(result)
+
+        assert "Deleted" in text
+        assert "backup:" not in text
+        assert not test_file.exists()
+        assert not any((tmp_path / ".soothe" / "backups").glob("*"))
+
+    def test_explicit_backup_overrides_backup_enabled(self, tmp_path: Path) -> None:
+        """Explicit backup=True wins over backup_enabled=False."""
+        backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=False)
+        middleware = SootheFilesystemMiddleware(backend=backend, backup_enabled=False)
+        test_file = tmp_path / "explicit_backup.txt"
+        test_file.write_text("content")
+
+        tool = next(t for t in middleware.tools if t.name == "delete")
+        result = _invoke_tool(middleware, tool, {"file_path": str(test_file), "backup": True})
+        text = _tool_output_text(result)
+
+        assert "Deleted" in text
+        assert "backup:" in text
+        assert any((tmp_path / ".soothe" / "backups").glob("explicit_backup.txt.*.bak"))
+
+    def test_explicit_backup_false_overrides_backup_enabled(self, tmp_path: Path) -> None:
+        """Explicit backup=False wins over backup_enabled=True."""
+        backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=False)
+        middleware = SootheFilesystemMiddleware(backend=backend, backup_enabled=True)
+        test_file = tmp_path / "explicit_no_backup.txt"
+        test_file.write_text("content")
+
+        tool = next(t for t in middleware.tools if t.name == "delete")
+        result = _invoke_tool(middleware, tool, {"file_path": str(test_file), "backup": False})
+        text = _tool_output_text(result)
+
+        assert "Deleted" in text
+        assert "backup:" not in text
+        assert not (tmp_path / ".soothe" / "backups").exists()
