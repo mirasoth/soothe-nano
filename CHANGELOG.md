@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-23
+
+### Fixed
+
+- `SootheFilesystemMiddleware` now injects `backup=self._backup_enabled` into `delete` tool calls when the caller omits `backup`, so the constructor's `backup_enabled` kwarg is honored (previously only `backup_dir` was injected and `backup_enabled=False` had no effect). Explicit `backup` values continue to win.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.2.1...v2.2.2
+
 ## [2.2.1] - 2026-12-22
 
 ### Fixed
