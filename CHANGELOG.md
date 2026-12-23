@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-23
+
+### Fixed
+
+- `WorkspaceAwareBackend` and `NormalizedPathBackend` `write`/`awrite`/`edit`/`aedit` now accept a `backup` keyword argument and forward it to the underlying filesystem, matching `BackendProtocol`. Previously `soothe-deepagents` `CompositeBackend` (which wraps every host backend to advertise the artifacts root) forwarded `backup=` unconditionally and every host `write_file`/`edit_file`/`edit_lines` tool call failed with `TypeError: ... got an unexpected keyword argument 'backup'`. `edit`/`aedit` keep `backup=True` as the default to preserve the filesystem layer's edit-backup semantics; `write`/`awrite` default to `False`.
+
+### Changed
+
+- Security risk hints log once (`operation_guard`) instead of twice — the policy layer no longer echoes the same `risk_hint` warning.
+- `wizsearch` crawl failures log at WARNING with the error type instead of ERROR plus traceback; fetch failures are routine crawler outcomes.
+- "Plugins already loaded" demoted to DEBUG — it fires on every pooled agent creation after the first.
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.2.2...v2.2.3
+
 ## [2.2.2] - 2026-12-23
 
 ### Fixed
