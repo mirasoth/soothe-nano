@@ -787,10 +787,13 @@ async def perform_wizsearch_crawl(
                 elapsed_ms,
             )
         else:
-            logger.exception(
-                "[Wizsearch] crawl failed url=%r elapsed_ms=%d",
+            # Fetch failures (HTTP status, TLS, robots, JS-only pages) are
+            # routine for a crawler — warn with the error type, no traceback.
+            logger.warning(
+                "[Wizsearch] crawl failed url=%r elapsed_ms=%d error=%s",
                 log_preview(validated_url, chars=_LOG_URL_CHARS),
                 elapsed_ms,
+                type(exc).__name__,
             )
 
         _log_crawl_done(

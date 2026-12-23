@@ -46,7 +46,8 @@ async def load_plugins(config: "SootheConfig") -> PluginRegistry:
     global _global_registry, _global_lifecycle_manager
 
     if _global_registry is not None:
-        logger.warning("Plugins already loaded, returning existing registry")
+        # Expected on every pooled agent creation after the first.
+        logger.debug("Plugins already loaded, returning existing registry")
         return _global_registry
 
     logger.info("Loading plugins...")
