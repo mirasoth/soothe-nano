@@ -30,7 +30,7 @@ from soothe_nano.protocols.operation_security import (
 )
 from soothe_nano.security.path_security import DANGEROUS_COMPONENT_NAMES
 from soothe_nano.utils import expand_path
-from soothe_nano.workspace.workspace_paths import WorkspacePaths
+from soothe_nano.workspace.workspace_paths import WorkspacePaths, virtual_workspace_from_security
 
 logger = logging.getLogger(__name__)
 
@@ -482,7 +482,7 @@ class WorkspaceToolOperationSecurity(OperationSecurityProtocol):
         resolved_path = expand_path(anchored_path)
         if (
             workspace_root is not None
-            and not security.allow_paths_outside_workspace
+            and virtual_workspace_from_security(security)
             and WorkspacePaths(workspace_root).should_use_virtual_path_resolution(file_path)
         ):
             try:
@@ -541,7 +541,7 @@ class WorkspaceToolOperationSecurity(OperationSecurityProtocol):
                     self._path_matches_pattern(workspace_root, pattern)
                     for pattern in _HOST_ROOT_SENSITIVE_PATH_PATTERNS
                 )
-                if not security.allow_paths_outside_workspace:
+                if virtual_workspace_from_security(security):
                     return _fs_decision(
                         "filesystem.sensitive_system_path"
                         if host_root_hit

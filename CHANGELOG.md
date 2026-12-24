@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `security.virtual_workspace` (default `true`, secure) is the single canonical switch for the virtual workspace mode — env `SOOTHE_SECURITY__VIRTUAL_WORKSPACE`. `SootheConfig` now supports nested env overrides via `SOOTHE_<SECTION>__<FIELD>` (`env_nested_delimiter`).
+
+### Changed
+
+- `security.allow_paths_outside_workspace` continues to work in compatible mode (YAML, env `SOOTHE_SECURITY__ALLOW_PATHS_OUTSIDE_WORKSPACE`, constructor kwarg, attribute assignment) and derives `virtual_workspace` as its inverse; supplying both with contradictory values fails loud. The negation now lives in exactly one place — `virtual_workspace_from_security` — shared by workspace path resolution, the operation guard, and shell path translation (previously each consumer negated the raw flag independently and could diverge).
+
 ## [2.2.3] - 2026-12-23
 
 ### Fixed

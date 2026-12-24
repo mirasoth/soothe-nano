@@ -177,10 +177,15 @@ class SootheConfigLoggingView:
 class SootheConfig(BaseSettings):
     """Top-level configuration for a Soothe agent.
 
-    Can be driven by environment variables (prefix `SOOTHE_`) or passed directly.
+    Can be driven by environment variables (prefix `SOOTHE_`) or passed
+    directly. Nested fields map with `__` (e.g.
+    `SOOTHE_SECURITY__ALLOW_PATHS_OUTSIDE_WORKSPACE=true`); YAML init
+    values take priority over environment variables.
     """
 
-    model_config = SettingsConfigDict(env_prefix="SOOTHE_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="SOOTHE_", env_nested_delimiter="__", extra="ignore"
+    )
 
     @model_validator(mode="before")
     @classmethod

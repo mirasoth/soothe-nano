@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from soothe_nano.config.constants import (
     DEFAULT_CODE_EXEC_MAX_OUTPUT_CHARS,
@@ -2358,11 +2358,19 @@ class AgentConfig(BaseModel):
     )
 
 
+def _coerce_bool(value: Any) -> bool:
+    """Coerce raw env/YAML values with pydantic's bool rules ("true"/"1"/...)."""
+    return bool(TypeAdapter(bool).validate_python(value))
+
+
 class SecurityConfig(BaseModel):
     """Security policy configuration for filesystem access control.
 
     Args:
-        allow_paths_outside_workspace: Allow access to paths outside workspace root.
+        virtual_workspace: Canonical mode — virtual materialized workspace with
+            paths outside the root denied (secure default ``True``).
+        allow_paths_outside_workspace: Legacy inverse mirror of
+            ``virtual_workspace`` (compatible mode; derive-only).
         require_approval_for_outside_paths: Require user approval for outside paths.
 
         denied_paths: Glob patterns for explicitly denied paths.
@@ -2387,7 +2395,15 @@ class SecurityConfig(BaseModel):
     5. Default deny
     """
 
-    allow_paths_outside_workspace: bool = False
+    virtual_workspace: bool = True
+    """Canonical workspace mode: file tools operate on a virtual materialized
+    view and paths outside the workspace root are denied (secure default).
+
+    Env: ``SOOTHE_SECURITY__VIRTUAL_WORKSPACE``. The legacy inverse key
+    ``allow_paths_outside_workspace`` (YAML, env
+    ``SOOTHE_SECURITY__ALLOW_PATHS_OUTSIDE_WORKSPACE``, constructor kwarg,
+    attribute assignment) keeps working via the property below.
+    """
     require_approval_for_outside_paths: bool = True
 
     denied_paths: list[str] = Field(
@@ -2436,6 +2452,48 @@ class SecurityConfig(BaseModel):
     """Sandbox tool-placement and backend configuration (RFC-CORE-013
     relocated this block from the top-level ``sandbox:`` key so the
     security-relevant surface lives under one section)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_virtual_workspace(cls, data: Any) -> Any:
+        """Digest the legacy inverse key into the canonical field.
+
+        ``virtual_workspace`` is canonical; ``allow_paths_outside_workspace``
+        is its legacy inverse (compatible mode: old configs, env vars, and
+        constructor kwargs keep working). Supplying both with contradictory
+        values fails loud.
+        """
+        if not isinstance(data, dict):
+            return data
+        legacy_raw = data.get("allow_paths_outside_workspace")
+        if legacy_raw is None and "allow_paths_outside_workspace" not in data:
+            return data
+        data.pop("allow_paths_outside_workspace", None)
+        new_raw = data.get("virtual_workspace")
+        if new_raw is None and "virtual_workspace" not in data:
+            data["virtual_workspace"] = not _coerce_bool(legacy_raw)
+            return data
+        try:
+            legacy_val = _coerce_bool(legacy_raw)
+            new_val = _coerce_bool(new_raw)
+        except ValueError:
+            # Let field validation report the malformed value.
+            return data
+        if legacy_val == new_val:
+            raise ValueError(
+                "security.virtual_workspace and security.allow_paths_outside_workspace "
+                "are inverses — set only one (prefer virtual_workspace)"
+            )
+        return data
+
+    @property
+    def allow_paths_outside_workspace(self) -> bool:
+        """Legacy inverse of ``virtual_workspace`` (compatible mode)."""
+        return not self.virtual_workspace
+
+    @allow_paths_outside_workspace.setter
+    def allow_paths_outside_workspace(self, value: bool) -> None:
+        self.virtual_workspace = not value
 
 
 # ---------------------------------------------------------------------------

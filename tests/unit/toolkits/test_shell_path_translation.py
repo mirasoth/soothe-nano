@@ -16,8 +16,8 @@ def test_virtual_mode_from_security_handles_none() -> None:
 
 
 def test_virtual_mode_from_security_reads_flag() -> None:
-    assert _virtual_mode_from_security(SimpleNamespace(allow_paths_outside_workspace=False)) is True
-    assert _virtual_mode_from_security(SimpleNamespace(allow_paths_outside_workspace=True)) is False
+    assert _virtual_mode_from_security(SimpleNamespace(virtual_workspace=True)) is True
+    assert _virtual_mode_from_security(SimpleNamespace(virtual_workspace=False)) is False
 
 
 def test_translate_skipped_when_virtual_mode_off(tmp_path: Path) -> None:

@@ -44,6 +44,19 @@ def _config_workspace_root(config: Any | None) -> str | None:
     return None
 
 
+def virtual_workspace_from_security(security: Any) -> bool:
+    """Single derivation of the virtual-workspace mode from a security config.
+
+    Reads the canonical `security.virtual_workspace` field; duck-typed
+    configs exposing only the legacy `allow_paths_outside_workspace`
+    attribute (compatible mode) derive it as the inverse.
+    """
+    canonical = getattr(security, "virtual_workspace", None)
+    if canonical is not None:
+        return bool(canonical)
+    return not bool(getattr(security, "allow_paths_outside_workspace", True))
+
+
 def _posix_first_segment_name(expanded: Path) -> str | None:
     parts = expanded.parts
     if not parts or parts[0] != "/":
@@ -81,7 +94,7 @@ class WorkspacePaths:
         if config is not None:
             security = getattr(config, "security", None)
             if security is not None:
-                virtual_mode = not getattr(security, "allow_paths_outside_workspace", True)
+                virtual_mode = virtual_workspace_from_security(security)
             fs = getattr(config, "filesystem_middleware", None)
             if fs is not None and hasattr(fs, "max_file_size_mb"):
                 max_file_size_mb = int(fs.max_file_size_mb)

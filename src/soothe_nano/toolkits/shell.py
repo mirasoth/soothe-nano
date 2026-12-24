@@ -346,7 +346,9 @@ def _virtual_mode_from_security(security_config: Any) -> bool:
     """Return True when the workspace is sandboxed (paths outside denied)."""
     if security_config is None:
         return False
-    return not bool(getattr(security_config, "allow_paths_outside_workspace", True))
+    from soothe_nano.workspace.workspace_paths import virtual_workspace_from_security
+
+    return virtual_workspace_from_security(security_config)
 
 
 def _tool_approval_allowlist_from_config() -> list[Any] | None:
