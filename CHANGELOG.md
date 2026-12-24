@@ -5,7 +5,7 @@ All notable changes to soothe-nano are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.2.4] - 2026-12-24
 
 ### Added
 
@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `security.allow_paths_outside_workspace` continues to work in compatible mode (YAML, env `SOOTHE_SECURITY__ALLOW_PATHS_OUTSIDE_WORKSPACE`, constructor kwarg, attribute assignment) and derives `virtual_workspace` as its inverse; supplying both with contradictory values fails loud. The negation now lives in exactly one place — `virtual_workspace_from_security` — shared by workspace path resolution, the operation guard, and shell path translation (previously each consumer negated the raw flag independently and could diverge).
+
+[Compare with previous version]: https://github.com/mirasoth/soothe-nano/compare/v2.2.3...v2.2.4
 
 ## [2.2.3] - 2026-12-23
 
